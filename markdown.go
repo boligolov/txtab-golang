@@ -215,6 +215,9 @@ func (m *markdown) table(t *Table) {
 		if f.OnDelete != "" {
 			s += ", on delete: " + f.OnDelete
 		}
+		if f.OnUpdate != "" {
+			s += ", on update: " + f.OnUpdate
+		}
 		keys = append(keys, s)
 	}
 	m.list(keys)

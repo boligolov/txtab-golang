@@ -180,7 +180,7 @@ func (p *plan) apply(a *Attrs) {
 
 // columnOrder is the order of attributes on a column line; the others follow as they are given.
 var columnOrder = []string{
-	"name", "title", "type", "unsigned", "required", "unique", "null", "escape", "enum", "default", "default-by", "identity", "sql-type", "unit", "description",
+	"name", "title", "sql-name", "type", "unsigned", "required", "unique", "null", "escape", "enum", "default", "default-by", "identity", "sql-type", "unit", "description",
 }
 
 // writersKeys say how the data is written, which is up to the writer.

@@ -357,3 +357,26 @@ func BenchmarkParse(b *testing.B) {
 		}
 	}
 }
+
+func TestStatementsInSchemas(t *testing.T) {
+	d := txtab.Parse([]byte("# texttables=1\n# table name=a schema=\"H R\" sql-name=\"order items\"\n# column name=id sql-name=\"Item No\" type=int identity=1\nid\n5\n"))
+	for table, script := range map[string]func(string) (*txtab.Script, error){"[order items]": d.Script, "[H R].[order items]": d.ScriptInSchemas} {
+		s, err := script("mssql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for q, err := range s.Statements() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(q, "insert") || strings.HasPrefix(q, "set") {
+				got = append(got, q)
+			}
+		}
+		want := []string{"set identity_insert " + table + " on", "insert into " + table + " ([Item No]) values\n(5)", "set identity_insert " + table + " off"}
+		if !slices.Equal(got, want) {
+			t.Errorf("%q", got)
+		}
+	}
+}

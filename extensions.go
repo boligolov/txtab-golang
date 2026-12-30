@@ -218,6 +218,10 @@ func checkConstraints(d *Doc, t *Table, c *column) {
 			continue
 		}
 		good = append(good, x)
+		if c.Limits == nil {
+			c.Limits = map[string]string{}
+		}
+		c.Limits[k] = c.Attrs.Get(k)
 	}
 	for _, x := range good {
 		keeps := func(v string) bool {

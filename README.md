@@ -75,6 +75,7 @@ doc.SQLFor("postgres", "sql-dql")     // only the queries
 
 s, err := doc.Script("postgres")      // CREATE TABLE from the description, with the file's own SQL in its place
 s.Before, s.After, s.Notes            // statements before and after the data, and what the database cannot do
+s, err = doc.ScriptInSchemas("postgres") // the same with each table in its schema=, not where the connection points
 for q, err := range s.Statements() {} // the same with INSERT statements for the data, in the order to run them
 ```
 

@@ -296,11 +296,11 @@ func checkTable(t *testing.T, got *txtab.Table, k string, v any) {
 	case "foreign_keys":
 		var have, want []string
 		for _, f := range got.ForeignKeys {
-			have = append(have, fmt.Sprint(f.Columns, f.Table, f.Target, orNull(f.OnDelete, f.OnDelete != "")))
+			have = append(have, fmt.Sprint(f.Columns, f.Table, f.Target, orNull(f.OnDelete, f.OnDelete != ""), orNull(f.OnUpdate, f.OnUpdate != "")))
 		}
 		for _, x := range v.([]any) {
 			f := x.(object)
-			want = append(want, fmt.Sprint(f["columns"], f["table"], f["target"], f["on_delete"]))
+			want = append(want, fmt.Sprint(f["columns"], f["table"], f["target"], f["on_delete"], f["on_update"]))
 		}
 		same(t, k, sorted(have), sorted(want))
 	default:
@@ -365,8 +365,12 @@ func TestSQL(t *testing.T) {
 	each(t, "sql", func(t *testing.T, e object, path string) {
 		d := load(t, path, nil)
 		has := func(list, db string) bool { return slices.Contains(texts(e[list]), db) }
+		script := d.Script
+		if e["schemas"] == true {
+			script = d.ScriptInSchemas
+		}
 		for _, db := range all {
-			s, err := d.Script(db)
+			s, err := script(db)
 			if has("refused", db) {
 				if err == nil {
 					t.Errorf("%s: not refused", db)

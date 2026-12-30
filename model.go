@@ -203,6 +203,8 @@ type Column struct {
 	Position int
 	// Parsed has the values in core notation, one for each record, when the column has parse-as or separator.
 	Parsed []Parsed
+	// Limits has the constraints that make sense, as written: min, max, len-min, len-max, pattern.
+	Limits map[string]string
 
 	index int // index= of a table without a header row, or -1
 }
@@ -222,6 +224,8 @@ type ForeignKey struct {
 	Target  []string
 	// OnDelete is cascade, set-null and so on, when it is written.
 	OnDelete string
+	// OnUpdate is the same for a change of the key it refers to.
+	OnUpdate string
 }
 
 // Note is a "# note" line.

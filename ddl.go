@@ -63,24 +63,41 @@ type rules struct {
 		Column   string
 		Note     string
 	}
+	Length struct {
+		SQL   string
+		NotOn *pattern `json:"not_on"`
+	}
+	// OwnTypes: the kind of a type, the types of a database that a check can compare
+	OwnTypes map[string]*pattern `json:"own_types"`
+	Schemas  *struct {
+		Create     string
+		Default    string
+		ForeignKey string `json:"foreign_key"`
+		Note       string
+	}
 	AfterTable string                             `json:"after_table"`
 	NotNull    *struct{ Nullable, Except string } `json:"not_null"`
-	Keys       struct {
-		PrimaryKey         string `json:"primary_key"`
-		Unique             string
-		ForeignKey         string `json:"foreign_key"`
-		Index              string
-		Check              string
-		OnDelete           []string                        `json:"on_delete"`
-		OnDeleteNotOn      []string                        `json:"on_delete_not_on"`
-		OneCascadePath     bool                            `json:"one_cascade_path"`
-		CheckNamed         bool                            `json:"check_named"`
-		ForeignKeyNamed    bool                            `json:"foreign_key_named"`
-		OneIndexPerColumns bool                            `json:"one_index_per_columns"`
-		NotInKeys          *pattern                        `json:"not_in_keys"`
-		MaxBytes           *struct{ Total, Character int } `json:"max_bytes"`
-	}
-	Warnings []string
+	Keys       ddlKeys
+	Warnings   []string
+}
+
+type ddlKeys struct {
+	PrimaryKey         string `json:"primary_key"`
+	Unique             string
+	ForeignKey         string `json:"foreign_key"`
+	Index              string
+	Check              string
+	CheckNull          bool                            `json:"check_null"`
+	CheckNotOn         []string                        `json:"check_not_on"`
+	OnDelete           []string                        `json:"on_delete"`
+	OnUpdate           []string                        `json:"on_update"`
+	OnDeleteNotOn      []string                        `json:"on_delete_not_on"`
+	OneCascadePath     bool                            `json:"one_cascade_path"`
+	CheckNamed         bool                            `json:"check_named"`
+	ForeignKeyNamed    bool                            `json:"foreign_key_named"`
+	OneIndexPerColumns bool                            `json:"one_index_per_columns"`
+	NotInKeys          *pattern                        `json:"not_in_keys"`
+	MaxBytes           *struct{ Total, Character int } `json:"max_bytes"`
 }
 
 // typeRules are tried in order.
@@ -91,6 +108,7 @@ type typeRule struct {
 	With []string
 	Max  map[string]int
 	Key  bool
+	Text bool
 	Note string
 }
 
@@ -161,12 +179,16 @@ type Script struct {
 	Notes []string
 	// Order has the names of the tables in the order to fill them.
 	Order []string
+	// Schemas: the tables are in the schemas of the file.
+	Schemas bool
 
 	doc *Doc
 }
 
 type ddlColumn struct {
 	name     string
+	sqlName  string // the name in the database
+	limits   map[string]string
 	position int
 	typ      Type
 	attrs    *Attrs
@@ -179,8 +201,12 @@ type ddlColumn struct {
 	start    string // the number of the next record, when the records are known
 }
 
+// place is where a table is in the database. schema is empty when the schemas are not asked for.
+type place struct{ schema, name string }
+
 type ddlTable struct {
 	*Table
+	place       place
 	columns     []*ddlColumn
 	unique      [][]string
 	foreignKeys []*ForeignKey
@@ -200,6 +226,17 @@ func (t *ddlTable) column(name string) *ddlColumn {
 	return nil
 }
 
+// inDB gives the names of columns in the database.
+func (t *ddlTable) inDB(names []string) []string {
+	out := slices.Clone(names)
+	for i, n := range names {
+		if c := t.column(n); c != nil {
+			out[i] = c.sqlName
+		}
+	}
+	return out
+}
+
 // needs says whether a column has no nulls.
 func (t *ddlTable) needs(c *ddlColumn) bool {
 	return c.required || slices.Contains(t.PrimaryKey, c.name)
@@ -214,15 +251,19 @@ func (t *ddlTable) full(key []string) bool {
 }
 
 // newDDLTable takes a table of a file with its columns in the order of the data.
-func newDDLTable(t *Table) *ddlTable {
-	out := &ddlTable{Table: t}
+func (r *rules) newTable(t *Table, schemas bool) *ddlTable {
+	out := &ddlTable{Table: t, place: place{name: orElse(t.Keys.Get("sql-name"), t.Name)}}
+	if schemas && r.Schemas != nil {
+		out.place.schema = t.Keys.Get("schema")
+	}
 	text, _ := ParseType("string")
 	for _, c := range t.Columns {
 		a := &c.Attrs
 		x := &ddlColumn{
 			name: orElse(c.Name(), "column_"+a.Get("index")), position: cmp.Or(c.Position+1, c.index+1, math.MaxInt) - 1, attrs: a,
-			sqlTypes: map[string]string{}, required: a.Flag("required"), unsigned: a.Flag("unsigned"), identity: a.Flag("identity"),
+			sqlTypes: map[string]string{}, required: a.Flag("required"), unsigned: a.Flag("unsigned"), identity: a.Flag("identity"), limits: c.Limits,
 		}
+		x.sqlName = orElse(a.Get("sql-name"), x.name)
 		var ok bool
 		if x.typ, ok = c.Type(); !ok {
 			x.typ = text
@@ -254,12 +295,12 @@ func newDDLTable(t *Table) *ddlTable {
 		}
 		name = orElse(name, fmt.Sprintf("column_%d", p))
 		out.note("%s: not described: taken for a text", name)
-		out.columns = append(out.columns, &ddlColumn{name: name, position: p, typ: text, attrs: new(Attrs)})
+		out.columns = append(out.columns, &ddlColumn{name: name, sqlName: name, position: p, typ: text, attrs: new(Attrs)})
 	}
 	slices.SortStableFunc(out.columns, func(a, b *ddlColumn) int { return cmp.Compare(a.position, b.position) })
 	for _, f := range t.ForeignKeys {
 		own := *f
-		own.OnDelete = strings.ReplaceAll(f.OnDelete, "-", " ")
+		own.OnDelete, own.OnUpdate = strings.ReplaceAll(f.OnDelete, "-", " "), strings.ReplaceAll(f.OnUpdate, "-", " ")
 		out.foreignKeys = append(out.foreignKeys, &own)
 	}
 	return out
@@ -278,11 +319,11 @@ func nextNumber(t *Table, position int) string {
 	return last.Add(last, big.NewInt(1)).String()
 }
 
-var place = regexp.MustCompile(`\{[a-z_]+\}`)
+var places = regexp.MustCompile(`\{[a-z_]+\}`)
 
 // fill puts values into {name} places.
 func fill(template string, values map[string]string) string {
-	return place.ReplaceAllStringFunc(template, func(m string) string {
+	return places.ReplaceAllStringFunc(template, func(m string) string {
 		if v, ok := values[m[1:len(m)-1]]; ok {
 			return v
 		}
@@ -304,6 +345,16 @@ func (r *rules) quote(n string) (string, error) {
 		return "", refuse("%s: a name cannot have %s: %s", r.Name, r.NotInNames, n)
 	}
 	return r.Quote[0] + strings.ReplaceAll(n, r.Quote[1], r.Quote[1]+r.Quote[1]) + r.Quote[1], nil
+}
+
+// full is the name of a table with its schema.
+func (r *rules) full(p place) (string, error) {
+	name, err := r.quote(p.name)
+	if p.schema == "" || err != nil {
+		return name, err
+	}
+	schema, err := r.quote(p.schema)
+	return schema + "." + name, err
 }
 
 func (r *rules) quoteAll(names []string) (string, error) {
@@ -343,25 +394,32 @@ func (r *rules) sqlType(c *ddlColumn, typ Type, db string, key bool, note func(s
 		one, err := r.sqlType(c, typ.element(), db, false, note)
 		return strings.ReplaceAll(rule[0].SQL, "{type}", one), err
 	}
+	rule, sql, err := r.rule(c, typ, db, key)
+	if err == nil && rule.Note != "" {
+		note(rule.Note)
+	}
+	return sql, err
+}
+
+// rule finds the rule for a type that is no array, and its SQL.
+func (r *rules) rule(c *ddlColumn, typ Type, db string, key bool) (*typeRule, string, error) {
 	name := typ.Name
 	if c.unsigned && typ.isInteger() {
 		name += " unsigned"
 	}
-	for _, rule := range r.Types[name] {
-		if rule.fits(typ) && (!rule.Key || key) {
-			if rule.Note != "" {
-				note(rule.Note)
-			}
+	all := r.Types[name]
+	for i := range all {
+		if rule := &all[i]; rule.fits(typ) && (!rule.Key || key) {
 			sizes := map[string]string{}
 			for _, k := range []string{"length", "precision", "scale", "fraction"} {
 				if n, ok := typ.param(k); ok {
 					sizes[k] = strconv.Itoa(n)
 				}
 			}
-			return fill(rule.SQL, sizes), nil
+			return rule, fill(rule.SQL, sizes), nil
 		}
 	}
-	return "", refuse("%s: no type for %s in %s", c.name, typ, db)
+	return nil, "", refuse("%s: no type for %s in %s", c.name, typ, db)
 }
 
 func (rule *typeRule) fits(typ Type) bool {
@@ -506,8 +564,24 @@ func (r *rules) ordered(all []*ddlTable, own map[string]bool) []*ddlTable {
 	if k.ForeignKey == "none" {
 		return all
 	}
+	if r.Schemas != nil && r.Schemas.ForeignKey == "in one schema" {
+		at := map[string]string{}
+		for _, t := range all {
+			at[t.Name] = t.place.schema
+		}
+		for _, t := range all {
+			t.foreignKeys = slices.DeleteFunc(t.foreignKeys, func(f *ForeignKey) bool {
+				apart := at[f.Table] != t.place.schema
+				if apart {
+					t.note("the foreign key to %s is left out: it is in another schema", f.Table)
+				}
+				return apart
+			})
+		}
+	}
 	keys := map[string][][]string{}
-	reach := map[string]map[string]bool{} // from which tables on delete goes to which
+	// from which tables on delete goes to which, and on update
+	onDelete, onUpdate := map[string]map[string]bool{}, map[string]map[string]bool{}
 	left := map[string]bool{}
 	for _, t := range all {
 		some := [][]string{t.PrimaryKey}
@@ -516,7 +590,8 @@ func (r *rules) ordered(all []*ddlTable, own map[string]bool) []*ddlTable {
 				some = append(some, u)
 			}
 		}
-		keys[t.Name], reach[t.Name], left[t.Name] = some, map[string]bool{t.Name: true}, true
+		keys[t.Name], left[t.Name] = some, true
+		onDelete[t.Name], onUpdate[t.Name] = map[string]bool{t.Name: true}, map[string]bool{t.Name: true}
 	}
 	var done []*ddlTable
 	for todo := slices.Clone(all); len(todo) > 0; {
@@ -549,7 +624,8 @@ func (r *rules) ordered(all []*ddlTable, own map[string]bool) []*ddlTable {
 				t.note("the foreign key to %s is left out: it closes a circle", f.Table)
 				continue
 			}
-			r.checkOnDelete(t, f, reach)
+			r.allow(t, f, "on delete", &f.OnDelete, r.Keys.OnDelete, onDelete)
+			r.allow(t, f, "on update", &f.OnUpdate, r.Keys.OnUpdate, onUpdate)
 			good = append(good, f)
 		}
 		t.foreignKeys = good
@@ -559,10 +635,12 @@ func (r *rules) ordered(all []*ddlTable, own map[string]bool) []*ddlTable {
 	return done
 }
 
-// checkOnDelete takes out what the database does not allow.
-func (r *rules) checkOnDelete(t *ddlTable, f *ForeignKey, reach map[string]map[string]bool) {
-	act := strings.ReplaceAll(f.OnDelete, " ", "-")
-	if !slices.Contains(r.Keys.OnDelete, act) {
+func dashed(act string) string { return strings.ReplaceAll(act, " ", "-") }
+
+// allow takes out an action that the database does not allow. event is on delete or on update; known: its actions there.
+func (r *rules) allow(t *ddlTable, f *ForeignKey, event string, action *string, known []string, reach map[string]map[string]bool) {
+	act := dashed(*action)
+	if !slices.Contains(known, act) {
 		return
 	}
 	some := func(is func(*ddlColumn) bool) bool {
@@ -580,8 +658,8 @@ func (r *rules) checkOnDelete(t *ddlTable, f *ForeignKey, reach map[string]map[s
 		})
 	})
 	if refused {
-		t.note("no on delete %s from %s: the database does not allow it for these columns", f.OnDelete, f.Table)
-		f.OnDelete = ""
+		t.note("no %s %s from %s: the database does not allow it for these columns", event, *action, f.Table)
+		*action = ""
 		return
 	}
 	if !r.Keys.OneCascadePath {
@@ -594,8 +672,8 @@ func (r *rules) checkOnDelete(t *ddlTable, f *ForeignKey, reach map[string]map[s
 		}
 		for n := range below {
 			if to[n] {
-				t.note("no on delete %s from %s: the database allows one path", f.OnDelete, f.Table)
-				f.OnDelete = ""
+				t.note("no %s %s from %s: the database allows one path", event, *action, f.Table)
+				*action = ""
 				return
 			}
 		}
@@ -612,10 +690,12 @@ type creation struct {
 	*ddlTable
 	rules *rules
 	db    string
+	all   map[string]*ddlTable
 	sql   map[string]string // types of the columns
 	err   error             // the first one
 
 	table, tableText  string // in quotes
+	schemaText        string
 	pk                []string
 	uniques, indexes  [][]string
 	pkDone            bool
@@ -626,6 +706,12 @@ type creation struct {
 
 func (c *creation) quote(name string) string {
 	s, err := c.rules.quote(name)
+	c.err = cmp.Or(c.err, err)
+	return s
+}
+
+func (c *creation) full(p place) string {
+	s, err := c.rules.full(p)
 	c.err = cmp.Or(c.err, err)
 	return s
 }
@@ -691,10 +777,22 @@ func (c *creation) fitsKey(names []string) bool {
 	return true
 }
 
-func (r *rules) create(t *ddlTable, db string) (*creation, error) {
-	c := &creation{ddlTable: t, rules: r, db: db, sql: map[string]string{}}
-	c.table, c.tableText = c.quote(t.Name), r.text(t.Name)
-	if s := t.Keys.Get("schema"); s != "" {
+func (r *rules) create(t *ddlTable, db string, all map[string]*ddlTable) (*creation, error) {
+	c := &creation{ddlTable: t, rules: r, db: db, all: all, sql: map[string]string{}}
+	c.table, c.tableText = c.full(t.place), r.text(t.place.name)
+	schema := t.place.schema
+	if schema == "" && r.Schemas != nil {
+		schema = r.Schemas.Default
+	}
+	c.schemaText = r.text(schema)
+	there := map[string]bool{}
+	for _, x := range t.columns {
+		if there[x.sqlName] {
+			return nil, refuse("%s: two columns are called %s in the database", t.Name, x.sqlName)
+		}
+		there[x.sqlName] = true
+	}
+	if s := t.Keys.Get("schema"); s != "" && t.place.schema == "" {
 		c.note("schema %s is not used: the table goes where the connection points", s)
 	}
 	for _, x := range t.columns {
@@ -711,10 +809,10 @@ func (r *rules) create(t *ddlTable, db string) (*creation, error) {
 	c.keys()
 	end := strings.ReplaceAll(r.AfterTable, "{key}", "tuple()")
 	if len(c.pk) > 0 {
-		end = strings.ReplaceAll(r.AfterTable, "{key}", "("+c.quoteAll(c.pk)+")")
+		end = strings.ReplaceAll(r.AfterTable, "{key}", "("+c.quoteAll(c.inDB(c.pk))+")")
 	}
 	if d := t.Keys.Get("description"); d != "" {
-		end += c.comment(r.Comments.InTable, r.Comments.Table, map[string]string{"table": c.table, "table_text": c.tableText, "text": r.text(d)})
+		end += c.comment(r.Comments.InTable, r.Comments.Table, map[string]string{"table": c.table, "table_text": c.tableText, "schema_text": c.schemaText, "text": r.text(d)})
 	}
 	c.before = append(c.before, "create table "+c.table+" (\n  "+strings.Join(c.lines, ",\n  ")+"\n)"+end)
 	return c, c.err
@@ -753,12 +851,14 @@ func (c *creation) chooseKeys() {
 
 func (c *creation) column(x *ddlColumn) {
 	r, onlyKey := c.rules, slices.Equal(c.pk, []string{x.name})
-	name, needed := c.quote(x.name), c.needs(x)
+	name, needed := c.quote(x.sqlName), c.needs(x)
 	typ := c.sqlType(x, func(n string) { c.note("%s: %s", x.name, n) })
 	if t, ok := r.Identity.Types[typ]; ok && x.identity {
 		typ = t
 	}
-	values := map[string]string{"table": c.table, "name": name, "type": typ, "table_text": c.tableText, "name_text": r.text(x.name)}
+	values := map[string]string{
+		"table": c.table, "name": name, "type": typ, "table_text": c.tableText, "name_text": r.text(x.sqlName), "schema_text": c.schemaText,
+	}
 	if n := r.NotNull; n != nil && !needed && !strings.HasPrefix(typ, n.Except) {
 		typ = strings.ReplaceAll(n.Nullable, "{type}", typ)
 	}
@@ -790,12 +890,12 @@ func (c *creation) column(x *ddlColumn) {
 	if needed && r.NotNull == nil && !(c.pkDone && onlyKey) {
 		line += " not null"
 	}
-	if _, own := x.sqlTypes[c.db]; len(x.choices) > 0 && !own && !x.typ.Array {
-		line += c.check(x, name)
-	}
 	if d := x.attrs.Get("description"); d != "" {
 		values["text"] = r.text(d)
 		line += c.comment(r.Comments.InColumn, r.Comments.Column, values)
+	}
+	if condition := c.condition(x, name, needed); condition != "" {
+		line += c.check(x, condition)
 	}
 	c.lines = append(c.lines, line)
 }
@@ -804,7 +904,7 @@ func (c *creation) column(x *ddlColumn) {
 func (c *creation) identity(x *ddlColumn, values map[string]string) string {
 	i := &c.rules.Identity
 	values = maps.Clone(values)
-	values["sequence"] = c.quote(short("seq_" + c.Name + "_" + x.name))
+	values["sequence"] = c.full(place{c.place.schema, short("seq_" + c.Name + "_" + x.name)})
 	values["sequence_text"] = c.rules.text(values["sequence"])
 	for _, s := range i.Before {
 		start := ""
@@ -829,26 +929,148 @@ func (c *creation) identity(x *ddlColumn, values map[string]string) string {
 	return fill(i.Column, values)
 }
 
-// check allows only the values of enum.
-func (c *creation) check(x *ddlColumn, name string) string {
-	var all []string
-	for _, v := range x.choices {
-		if x.typ.isInteger() {
-			all = append(all, c.value(v, x))
-		} else {
-			all = append(all, c.rules.text(v))
-		}
-	}
-	check := name + " in (" + strings.Join(all, ", ") + ")"
+// check gives a CHECK for the line of a column, or adds one after the data.
+func (c *creation) check(x *ddlColumn, condition string) string {
 	own := func() string { return c.quote(short("ck_" + c.Name + "_" + x.name)) }
 	if c.rules.Keys.Check != "in_table" {
-		c.after = append(c.after, "alter table "+c.table+" add constraint "+own()+" check "+check)
+		c.after = append(c.after, "alter table "+c.table+" add constraint "+own()+" check ("+condition+")")
 		return ""
 	}
 	if c.rules.Keys.CheckNamed {
-		return " constraint " + own() + " check (" + check + ")"
+		return " constraint " + own() + " check (" + condition + ")"
 	}
-	return " check (" + check + ")"
+	return " check (" + condition + ")"
+}
+
+type fkAction struct {
+	event, action string
+	known         bool // the database can do it
+}
+
+func (k *ddlKeys) actions(f *ForeignKey) [2]fkAction {
+	return [2]fkAction{
+		{"on delete", f.OnDelete, slices.Contains(k.OnDelete, dashed(f.OnDelete))},
+		{"on update", f.OnUpdate, slices.Contains(k.OnUpdate, dashed(f.OnUpdate))},
+	}
+}
+
+// unchecked says why a column gets no check at all; empty: it does.
+func (c *creation) unchecked(x *ddlColumn) string {
+	k := &c.rules.Keys
+	kind := x.typ.Name
+	switch {
+	case x.typ.isInteger() || kind == "decimal" || kind == "double":
+		kind = "number"
+	case kind == "string":
+		kind = "text"
+	}
+	if x.typ.Array {
+		return "the column is an array"
+	}
+	if own := x.sqlTypes[c.db]; own != "" {
+		if known := c.rules.OwnTypes[kind]; known == nil || !known.MatchString(strings.ToLower(own)) {
+			return "the type is from sql-type"
+		}
+	}
+	if x.identity && slices.Contains(k.CheckNotOn, "identity") {
+		return "the database numbers the column"
+	}
+	for _, f := range c.foreignKeys {
+		for _, e := range k.actions(f) {
+			if e.known && slices.Contains(f.Columns, x.name) && slices.Contains(k.CheckNotOn, dashed(e.event)+" "+dashed(e.action)) {
+				return "a foreign key changes the column"
+			}
+		}
+	}
+	return ""
+}
+
+// condition makes the condition of the CHECK of a column. What cannot be checked is reported.
+func (c *creation) condition(x *ddlColumn, name string, needed bool) string {
+	r := c.rules
+	left := func(why string, keys ...string) {
+		if len(keys) > 0 {
+			c.note("%s: %s not checked: %s", x.name, strings.Join(keys, ", "), why)
+		}
+	}
+	there := func(keys ...string) []string {
+		return slices.DeleteFunc(keys, func(k string) bool { _, ok := x.limits[k]; return !ok })
+	}
+	left("every database has its own regular expressions", there("pattern")...)
+	var enum []string
+	if len(x.choices) > 0 {
+		enum = []string{"enum"}
+	}
+	bounds, lengths := there("min", "max"), there("len-min", "len-max")
+	if why := c.unchecked(x); why != "" {
+		left(why, slices.Concat(enum, bounds, lengths)...)
+		return ""
+	}
+
+	var parts []string
+	if len(enum) > 0 {
+		var all []string
+		for _, v := range x.choices {
+			if x.typ.isInteger() {
+				all = append(all, c.value(v, x))
+			} else {
+				all = append(all, r.text(v))
+			}
+		}
+		parts = append(parts, name+" in ("+strings.Join(all, ", ")+")")
+	}
+	compared := func(k string) string {
+		if strings.HasSuffix(k, "min") {
+			return " >= "
+		}
+		return " <= "
+	}
+	if x.attrs.Has("separator") {
+		left("they are for the parts of a value", slices.Concat(bounds, lengths)...)
+		bounds, lengths = nil, nil
+	}
+	if len(bounds) > 0 {
+		rule, _, err := r.rule(x, x.typ, c.db, false)
+		c.err = cmp.Or(c.err, err)
+		switch {
+		case x.attrs.Has("parse-as"):
+			left("the column is a text, not a "+x.attrs.Get("parse-as"), bounds...)
+			bounds = nil
+		case err != nil:
+			return ""
+		case rule.Text:
+			left("the database keeps the values as text", bounds...)
+			bounds = nil
+		}
+	}
+	for _, k := range bounds {
+		v := x.limits[k]
+		if strings.HasSuffix(v, "Infinity") && r.Literals.SpecialNumbers == "" {
+			left("the database has no "+v, k)
+			continue
+		}
+		v = c.value(v, x)
+		if x.typ.Name == "float" { // 0.1 of 32 bits is not 0.1 of 64
+			v = "cast(" + v + " as " + c.sql[x.name] + ")"
+		}
+		parts = append(parts, name+compared(k)+v)
+	}
+	switch {
+	case x.typ.Name != "string":
+		left("the column is no text in the database", lengths...)
+	case r.Length.NotOn != nil && r.Length.NotOn.MatchString(c.sql[x.name]):
+		left("the database does not count the characters of a long text", lengths...)
+	default:
+		for _, k := range lengths {
+			n := orElse(strings.TrimLeft(x.limits[k], "0"), "0")
+			parts = append(parts, fill(r.Length.SQL, map[string]string{"name": name})+compared(k)+n)
+		}
+	}
+	all := strings.Join(parts, " and ")
+	if all != "" && r.Keys.CheckNull && !needed {
+		return name + " is null or (" + all + ")"
+	}
+	return all
 }
 
 func (c *creation) keys() {
@@ -857,10 +1079,10 @@ func (c *creation) keys() {
 	if len(c.pk) > 0 && k.PrimaryKey == "none" {
 		c.note("the primary key is not checked")
 	} else if len(c.pk) > 0 && !c.pkDone {
-		c.lines = append(c.lines, "primary key ("+c.quoteAll(c.pk)+")")
+		c.lines = append(c.lines, "primary key ("+c.quoteAll(c.inDB(c.pk))+")")
 	}
 	for i, u := range c.uniques {
-		names := c.quoteAll(u)
+		names := c.quoteAll(c.inDB(u))
 		full := !slices.ContainsFunc(u, func(n string) bool {
 			x := c.ddlTable.column(n)
 			return !slices.Contains(c.pk, n) && (x == nil || !x.required)
@@ -872,7 +1094,7 @@ func (c *creation) keys() {
 			c.lines = append(c.lines, "unique ("+names+")")
 		default: // nulls would count as equal
 			var some []string
-			for _, n := range u {
+			for _, n := range c.inDB(u) {
 				some = append(some, c.quote(n)+" is not null")
 			}
 			c.after = append(c.after, fmt.Sprintf("create unique index %s on %s (%s) where %s", generated("uq", i), c.table, names, strings.Join(some, " and ")))
@@ -882,7 +1104,7 @@ func (c *creation) keys() {
 		if k.Index == "none" {
 			c.note("no indexes")
 		} else {
-			c.after = append(c.after, fmt.Sprintf("create index %s on %s (%s)", generated("ix", i), c.table, c.quoteAll(x)))
+			c.after = append(c.after, fmt.Sprintf("create index %s on %s (%s)", generated("ix", i), c.table, c.quoteAll(c.inDB(x))))
 		}
 	}
 	for i, f := range c.foreignKeys {
@@ -890,12 +1112,15 @@ func (c *creation) keys() {
 			c.note("no foreign keys")
 			continue
 		}
-		q := fmt.Sprintf("foreign key (%s) references %s (%s)", c.quoteAll(f.Columns), c.quote(f.Table), c.quoteAll(f.Target))
-		if f.OnDelete != "" && f.OnDelete != "no action" {
-			if slices.Contains(k.OnDelete, strings.ReplaceAll(f.OnDelete, " ", "-")) {
-				q += " on delete " + f.OnDelete
-			} else {
-				c.note("no on delete %s", f.OnDelete)
+		to := c.all[f.Table]
+		q := fmt.Sprintf("foreign key (%s) references %s (%s)", c.quoteAll(c.inDB(f.Columns)), c.full(to.place), c.quoteAll(to.inDB(f.Target)))
+		for _, e := range k.actions(f) {
+			switch {
+			case e.action == "" || e.action == "no action":
+			case e.known:
+				q += " " + e.event + " " + e.action
+			default:
+				c.note("no %s %s", e.event, e.action)
 			}
 		}
 		switch {
@@ -955,14 +1180,20 @@ func (d *Doc) statement(s *SQL) (string, error) {
 
 var createTable = regexp.MustCompile(`(?i)\Acreate\s+table\b`)
 
+// ScriptInSchemas is [Doc.Script] with each table in its schema=. It makes the schemas that are not there.
+func (d *Doc) ScriptInSchemas(dialect string) (*Script, error) { return d.script(dialect, true) }
+
 // Script makes the tables of a file in a database: postgres, mysql, or with a version, postgres-17. What the file has
 // for this database takes its place: a CREATE TABLE of a person wins over a generated one. The error is an [*Error].
-func (d *Doc) Script(dialect string) (*Script, error) {
+// The tables go where the connection points.
+func (d *Doc) Script(dialect string) (*Script, error) { return d.script(dialect, false) }
+
+func (d *Doc) script(dialect string, schemas bool) (*Script, error) {
 	r, err := rulesFor(dialect)
 	if err != nil {
 		return nil, err
 	}
-	out := &Script{Dialect: dialect, doc: d}
+	out := &Script{Dialect: dialect, Schemas: schemas, doc: d}
 	own, last := map[int][]string{}, []string(nil)
 	for _, s := range d.SQL {
 		if s.Keyword == "sql-dql" || !MatchesDialect(s.Dialect, dialect) {
@@ -983,12 +1214,13 @@ func (d *Doc) Script(dialect string) (*Script, error) {
 		}
 	}
 	var all []*ddlTable
-	made := map[string]bool{}
+	made, byName := map[string]bool{}, map[string]*ddlTable{}
 	var unnamed []string
 	for _, t := range d.Tables {
 		sql, ok := own[t.Position]
 		if t.Name != "" {
-			all = append(all, newDDLTable(t))
+			all = append(all, r.newTable(t, schemas))
+			byName[t.Name] = all[len(all)-1]
 			made[t.Name] = ok
 		} else if ok {
 			unnamed = append(unnamed, sql...)
@@ -997,6 +1229,7 @@ func (d *Doc) Script(dialect string) (*Script, error) {
 		}
 	}
 	var foreignKeys []string
+	there, madeSchemas := map[place]bool{}, map[string]bool{}
 	for _, t := range r.ordered(all, made) {
 		out.Order = append(out.Order, t.Name)
 		if made[t.Name] {
@@ -1004,7 +1237,28 @@ func (d *Doc) Script(dialect string) (*Script, error) {
 			out.Notes = append(out.Notes, t.Name+": made by the SQL in the file")
 			continue
 		}
-		c, err := r.create(t, baseOf(dialect))
+		if there[t.place] {
+			hint := ""
+			if !schemas && t.Keys.Get("schema") != "" {
+				hint = "; they may be in different schemas: ask for schemas"
+			}
+			return nil, refuse("two tables are called %s in the database%s", t.place.name, hint)
+		}
+		there[t.place] = true
+		if s := t.place.schema; s != "" && !madeSchemas[s] {
+			madeSchemas[s] = true
+			name, err := r.quote(s)
+			if err != nil {
+				return nil, err
+			}
+			if r.Schemas.Create != "" {
+				out.Before = append(out.Before, fill(r.Schemas.Create, map[string]string{"schema": name, "schema_text": r.text(s), "schema_name_text": r.text(name)}))
+			}
+			if r.Schemas.Note != "" {
+				out.Notes = append(out.Notes, s+": "+r.Schemas.Note)
+			}
+		}
+		c, err := r.create(t, baseOf(dialect), byName)
 		if err != nil {
 			return nil, err
 		}
@@ -1059,7 +1313,7 @@ func (s *Script) Statements() iter.Seq2[string, error] {
 			if t == nil {
 				continue
 			}
-			goOn, err := r.insert(t, baseOf(s.Dialect), each)
+			goOn, err := r.insert(r.newTable(t, s.Schemas), baseOf(s.Dialect), each)
 			if err != nil {
 				yield("", err)
 				return
@@ -1073,24 +1327,23 @@ func (s *Script) Statements() iter.Seq2[string, error] {
 }
 
 // insert fills a table; false when each does not want more.
-func (r *rules) insert(t *Table, db string, each func(string) bool) (bool, error) {
+func (r *rules) insert(t *ddlTable, db string, each func(string) bool) (bool, error) {
 	if !t.Read {
 		return false, refuse("%s: the data in %s cannot be read", t.Name, t.Reference)
 	}
 	if len(t.Records) == 0 {
 		return true, nil
 	}
-	table, err := r.quote(t.Name)
+	table, err := r.full(t.place)
 	if err != nil {
 		return false, err
 	}
-	columns := newDDLTable(t).columns
-	columns = slices.DeleteFunc(columns, func(c *ddlColumn) bool { return c.position >= t.Width })
+	columns := slices.DeleteFunc(t.columns, func(c *ddlColumn) bool { return c.position >= t.Width })
 	numbered := false
 	var list []string
 	for _, c := range columns {
 		numbered = numbered || c.identity
-		list = append(list, c.name)
+		list = append(list, c.sqlName)
 	}
 	names, err := r.quoteAll(list)
 	if err != nil {

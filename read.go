@@ -24,7 +24,7 @@ type foreignKeyLine struct {
 	line    int
 	columns []string
 	// references is empty when it is not written.
-	references, onDelete string
+	references, onDelete, onUpdate string
 }
 
 // setLine is a "# unique" or "# index" line.
@@ -341,7 +341,7 @@ func (r *reading) directive(kw, payload string, line int) *Diagnostic {
 		if err != nil {
 			return err
 		}
-		b.foreignKeys = append(b.foreignKeys, foreignKeyLine{line, list(&a, "columns"), a.Get("references"), a.Get("on-delete")})
+		b.foreignKeys = append(b.foreignKeys, foreignKeyLine{line, list(&a, "columns"), a.Get("references"), a.Get("on-delete"), a.Get("on-update")})
 	case "unique", "index":
 		a, err := r.keys(kw, payload, line)
 		if err != nil {
@@ -827,7 +827,7 @@ func (r *reading) resolveKeys() {
 					r.doc.report("references-unresolved", c.Line, to)
 					continue
 				}
-				keys = append(keys, foreignKeyLine{c.Line, []string{c.Name()}, to, ""})
+				keys = append(keys, foreignKeyLine{c.Line, []string{c.Name()}, to, "", ""})
 			}
 		}
 		for _, f := range append(keys, b.foreignKeys...) {
@@ -843,7 +843,7 @@ func (r *reading) resolveKeys() {
 				r.doc.report("references-unresolved", f.line, name)
 				continue
 			}
-			t.ForeignKeys = append(t.ForeignKeys, &ForeignKey{f.columns, name, slices.Clone(target), f.onDelete})
+			t.ForeignKeys = append(t.ForeignKeys, &ForeignKey{f.columns, name, slices.Clone(target), f.onDelete, f.onUpdate})
 		}
 	}
 }
