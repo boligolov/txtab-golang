@@ -1,3 +1,6 @@
 .idea/
 *.test
 *.out
+
+# vocabularies of the specification: scripts/fetch-spec downloads them
+/data/

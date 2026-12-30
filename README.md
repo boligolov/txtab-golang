@@ -82,6 +82,28 @@ Dialects: postgres, mysql, mariadb, mssql, oracle, clickhouse, duckdb, sqlite. A
 
 What cannot be written, changed or made in a database is refused with a `*txtab.Error`.
 
+## Build from source
+
+The code is driven by the vocabularies of the specification: [core.json](https://texttables.dev/spec/core.json), [extensions.json](https://texttables.dev/spec/extensions.json) and [ddl.json](https://texttables.dev/spec/ddl.json). There is no copy of them in this repository. Download them after cloning, and again when the specification changes:
+
+```sh
+scripts/fetch-spec.sh
+powershell -ExecutionPolicy Bypass -File scripts/fetch-spec.ps1   # Windows
+```
+
+`go get` takes a module as it is in git, so a release is a tagged commit, outside the branch, that has the files:
+
+```sh
+scripts/fetch-spec.sh
+go test ./...
+git switch --detach
+git add -f data
+git commit -m "Release v1.0.0"
+git tag v1.0.0
+git push origin v1.0.0
+git switch -   # git removes data/ here: download it again
+```
+
 ## Tests
 
 ```sh
@@ -100,4 +122,4 @@ They run the fixtures of the specification from `../texttables`, or from `$TXTAB
 | `write.go`, `edit.go`, `describe.go` | A new file, a changed file, a description of a CSV |
 | `ddl.go` | SQL |
 | `markdown.go` | Markdown |
-| `vocab.go`, `data/` | `core.json`, `extensions.json`, `ddl.json`: copies from the specification, which the code is driven by |
+| `vocab.go`, `data/` | `core.json`, `extensions.json`, `ddl.json`: the vocabularies, downloaded by `scripts/fetch-spec` |

@@ -343,7 +343,7 @@ func TestVocabulariesAreThoseOfTheSpecification(t *testing.T) {
 		own, err1 := os.ReadFile(filepath.Join("data", name))
 		its, err2 := os.ReadFile(filepath.Join(spec(t), "spec", name))
 		if err1 != nil || err2 != nil || !bytes.Equal(bytes.ReplaceAll(own, []byte("\r"), nil), bytes.ReplaceAll(its, []byte("\r"), nil)) {
-			t.Errorf("copy spec/%s to data", name)
+			t.Errorf("data/%s is not that of the specification: scripts/fetch-spec", name)
 		}
 	}
 }
