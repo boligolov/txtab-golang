@@ -167,7 +167,7 @@ func (r *reading) checkKeys(kind string, a *Attrs, line int) (out Attrs, err *Di
 			r.doc.report("key-misplaced", line, k)
 			continue
 		}
-		d := spec.Keys.Get(k)
+		d := spec.key(k)
 		if d == nil {
 			if !r.knowsKey(kind, k) {
 				r.doc.report(orElse(spec.UnknownKey, "key-unknown"), line, k)
@@ -412,9 +412,9 @@ func (r *reading) column(payload string, line int, header bool, b *block) *Diagn
 			return failure("value-invalid", line, k+" with another default")
 		}
 	}
-	for _, x := range a.Values("sql-type") {
-		if dialect, _, _ := strings.Cut(x, " "); !isDialect(dialect) {
-			r.doc.report("sql-dialect-unknown", line, x)
+	for _, k := range a.Keys() {
+		if dialect, ok := dialectOfType(k); ok && !isKnownDialect(dialect) {
+			r.doc.report("sql-dialect-unknown", line, k)
 		}
 	}
 	c := &Column{Attrs: a, Line: line, Position: -1, index: -1}
@@ -445,7 +445,7 @@ func (r *reading) sql(kw, payload string, line, table int) *Diagnostic {
 	spec := &core().SQL
 	dialect, statement, _ := strings.Cut(strings.Trim(payload, " "), " ")
 	statement = strings.Trim(statement, " ")
-	if statement == "" || !spec.DialectPattern.MatchString(dialect) {
+	if statement == "" || !isDialect(dialect) {
 		r.doc.report("sql-malformed", line, "")
 		return nil
 	}
@@ -461,7 +461,7 @@ func (r *reading) sql(kw, payload string, line, table int) *Diagnostic {
 			return failure("reference-escapes-dir", line, s.Script)
 		}
 	}
-	if !isDialect(dialect) {
+	if !isKnownDialect(dialect) {
 		r.doc.report("sql-dialect-unknown", line, dialect)
 	}
 	r.doc.SQL = append(r.doc.SQL, s)
@@ -474,7 +474,7 @@ func baseOf(dialect string) string {
 	return base
 }
 
-func isDialect(name string) bool {
+func isKnownDialect(name string) bool {
 	_, ok := core().SQL.Dialects[baseOf(name)]
 	return ok
 }

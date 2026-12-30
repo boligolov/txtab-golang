@@ -63,6 +63,27 @@ func ExampleEditor() {
 	// # note col=amount paid twice
 }
 
+func TestDialectVersions(t *testing.T) {
+	for _, x := range []struct {
+		written, target string
+		want            bool
+	}{
+		{"postgres-17", "postgres-17-1", true}, {"postgres-17-1", "postgres-17", true}, {"postgres-17", "postgres", true},
+		{"postgres-1", "postgres-17", false}, {"postgres-17-2", "postgres-17-1", false}, {"mysql", "postgres", false},
+	} {
+		if got := txtab.MatchesDialect(x.written, x.target); got != x.want {
+			t.Errorf("%s for %s: %v", x.written, x.target, got)
+		}
+	}
+	d := txtab.Parse([]byte("# texttables=1\n# table name=t\na\n1\n"))
+	for _, dialect := range []string{"mysql-8.4", "postgres-", "Postgres"} {
+		_, err := d.Script(dialect)
+		mustRefuse(t, dialect, err)
+		_, err = d.SQLFor(dialect)
+		mustRefuse(t, dialect, err)
+	}
+}
+
 func newTable(rows ...txtab.Record) *txtab.NewTable {
 	return &txtab.NewTable{
 		Name:    "t",

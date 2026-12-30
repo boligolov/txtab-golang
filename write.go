@@ -180,7 +180,7 @@ func (p *plan) apply(a *Attrs) {
 
 // columnOrder is the order of attributes on a column line; the others follow as they are given.
 var columnOrder = []string{
-	"name", "title", "sql-name", "type", "unsigned", "required", "unique", "null", "escape", "enum", "default", "default-by", "identity", "sql-type", "unit", "description",
+	"name", "title", "sql-name", "type", "unsigned", "required", "unique", "null", "escape", "enum", "default", "default-by", "identity", sqlType, "unit", "description",
 }
 
 // writersKeys say how the data is written, which is up to the writer.
@@ -324,7 +324,19 @@ func (t *NewTable) write(w writer) (int, error) {
 // inOrder gives the attributes of a column line as they are written.
 func inOrder(a *Attrs) (out Attrs) {
 	keys := &core().Lines["column"].Keys
-	for _, k := range append(slices.Clone(columnOrder), a.Keys()...) {
+	var order []string
+	for _, k := range columnOrder {
+		if k != sqlType {
+			order = append(order, k)
+			continue
+		}
+		for _, k := range a.Keys() {
+			if _, ok := dialectOfType(k); ok {
+				order = append(order, k)
+			}
+		}
+	}
+	for _, k := range append(order, a.Keys()...) {
 		if d := keys.Get(k); a.Has(k) && !(d != nil && d.Kind == "flag" && a.Get(k) == "0") {
 			out.Set(k, a.Values(k)...)
 		}

@@ -71,7 +71,9 @@ type lineDef struct {
 	UnknownKey    string   `json:"unknown_key"`
 	MisplacedKeys []string `json:"misplaced_keys"`
 	Keys          Map[*keyDef]
-	Known         json.RawMessage
+	// DialectKeys end with a SQL dialect; here is what is before it.
+	DialectKeys Map[*keyDef] `json:"dialect_keys"`
+	Known       json.RawMessage
 }
 
 // keyDef is a key of a line, or an attribute of a column.
@@ -205,9 +207,34 @@ func codeOf(code string) codeDef {
 }
 
 func isList(line, key string) bool {
-	d := core().Lines[line].Keys.Get(key)
+	d := core().Lines[line].key(key)
 	return d != nil && d.List
 }
+
+// key says what core.json has about a key of a line; nil: it is not known.
+func (l *lineDef) key(key string) *keyDef {
+	if d := l.Keys.Get(key); d != nil {
+		return d
+	}
+	for start, d := range l.DialectKeys.All() {
+		if dialect, ok := strings.CutPrefix(key, start); ok && isDialect(dialect) {
+			return d
+		}
+	}
+	return nil
+}
+
+// isDialect says whether s is written like a SQL dialect. It may be one that is not known.
+func isDialect(s string) bool { return core().SQL.DialectPattern.MatchString(s) }
+
+// dialectOfType gives the dialect at the end of a key such as sql-type-postgres-17.
+func dialectOfType(key string) (string, bool) {
+	dialect, ok := strings.CutPrefix(key, sqlType)
+	return dialect, ok && isDialect(dialect)
+}
+
+// sqlType begins a key that ends with a dialect.
+const sqlType = "sql-type-"
 
 func isCustom(key string) bool { return strings.HasPrefix(key, core().File.CustomPrefix) }
 

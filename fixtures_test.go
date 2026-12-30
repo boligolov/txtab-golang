@@ -395,6 +395,14 @@ func TestSQL(t *testing.T) {
 				t.Errorf("%s: reported %q", db, s.Notes)
 			}
 		}
+		before, _ := e["before"].(object)
+		for db, want := range before {
+			s, err := d.Script(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			same(t, db, s.Before, texts(want))
+		}
 		extract, _ := e["extract"].(object)
 		for db, want := range extract {
 			for _, k := range []string{"sql-pre-data", "sql-post-data", "sql-dql"} {

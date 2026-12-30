@@ -193,8 +193,7 @@ type ddlColumn struct {
 	typ      Type
 	attrs    *Attrs
 	choices  []string
-	// sqlTypes: dialect, type
-	sqlTypes map[string]string
+	ownType  string // the type it has of its own in this database
 	required bool
 	unsigned bool
 	identity bool
@@ -251,7 +250,7 @@ func (t *ddlTable) full(key []string) bool {
 }
 
 // newDDLTable takes a table of a file with its columns in the order of the data.
-func (r *rules) newTable(t *Table, schemas bool) *ddlTable {
+func (r *rules) newTable(t *Table, dialect string, schemas bool) *ddlTable {
 	out := &ddlTable{Table: t, place: place{name: orElse(t.Keys.Get("sql-name"), t.Name)}}
 	if schemas && r.Schemas != nil {
 		out.place.schema = t.Keys.Get("schema")
@@ -261,7 +260,7 @@ func (r *rules) newTable(t *Table, schemas bool) *ddlTable {
 		a := &c.Attrs
 		x := &ddlColumn{
 			name: orElse(c.Name(), "column_"+a.Get("index")), position: cmp.Or(c.Position+1, c.index+1, math.MaxInt) - 1, attrs: a,
-			sqlTypes: map[string]string{}, required: a.Flag("required"), unsigned: a.Flag("unsigned"), identity: a.Flag("identity"), limits: c.Limits,
+			ownType: ownType(a, dialect), required: a.Flag("required"), unsigned: a.Flag("unsigned"), identity: a.Flag("identity"), limits: c.Limits,
 		}
 		x.sqlName = orElse(a.Get("sql-name"), x.name)
 		var ok bool
@@ -271,10 +270,6 @@ func (r *rules) newTable(t *Table, schemas bool) *ddlTable {
 		}
 		if e, ok := a.Lookup("enum"); ok {
 			x.choices = strings.Split(e, "|")
-		}
-		for _, s := range a.Values("sql-type") {
-			dialect, typ, _ := strings.Cut(s, " ")
-			x.sqlTypes[baseOf(dialect)] = strings.TrimSpace(typ)
 		}
 		if x.identity && t.Read {
 			x.start = nextNumber(t, c.Position)
@@ -377,8 +372,8 @@ func (r *rules) text(s string) string {
 
 // sqlType gives the type of a column; note gets what is lost.
 func (r *rules) sqlType(c *ddlColumn, typ Type, db string, key bool, note func(string)) (string, error) {
-	if own := c.sqlTypes[db]; own != "" {
-		return own, nil
+	if c.ownType != "" {
+		return c.ownType, nil
 	}
 	if typ.Array {
 		rule := r.Types["array"]
@@ -967,9 +962,9 @@ func (c *creation) unchecked(x *ddlColumn) string {
 	if x.typ.Array {
 		return "the column is an array"
 	}
-	if own := x.sqlTypes[c.db]; own != "" {
+	if own := x.ownType; own != "" {
 		if known := c.rules.OwnTypes[kind]; known == nil || !known.MatchString(strings.ToLower(own)) {
-			return "the type is from sql-type"
+			return "the type is written for this database"
 		}
 	}
 	if x.identity && slices.Contains(k.CheckNotOn, "identity") {
@@ -1134,15 +1129,45 @@ func (c *creation) keys() {
 	}
 }
 
-// MatchesDialect says whether SQL written for a dialect is meant for a target. Versions count when both have one.
+// MatchesDialect says whether SQL written for a dialect is meant for a target: postgres-17 is for postgres, postgres-17
+// and postgres-17-1.
 func MatchesDialect(written, target string) bool {
-	a, b := strings.TrimPrefix(written[len(baseOf(written)):], "-"), strings.TrimPrefix(target[len(baseOf(target)):], "-")
-	return baseOf(written) == baseOf(target) && (a == "" || b == "" || a == b)
+	a, b := strings.Split(written, "-"), strings.Split(target, "-")
+	n := min(len(a), len(b))
+	return slices.Equal(a[:n], b[:n])
+}
+
+// ownType gives the type a column has of its own in a database: the closest version counts, then the shortest, then
+// the last.
+func ownType(a *Attrs, target string) (found string) {
+	parts, common := 0, 0
+	for _, k := range a.Keys() {
+		dialect, ok := dialectOfType(k)
+		if !ok || !MatchesDialect(dialect, target) {
+			continue
+		}
+		n := strings.Count(dialect, "-") + 1
+		both := min(n, strings.Count(target, "-")+1)
+		if both > common || both == common && n <= parts {
+			found, parts, common = strings.Trim(a.Get(k), " "), n, both
+		}
+	}
+	return found
+}
+
+func checkTarget(dialect string) error {
+	if !isDialect(dialect) {
+		return refuse("%s is no SQL dialect: write it like postgres or mysql-8-4", dialect)
+	}
+	return nil
 }
 
 // SQLFor gives the SQL written in the file for a database, in the order to run it: sql-pre-data, sql-post-data, then the
 // queries of sql-dql, which are no part of loading. With keywords, only these lines. Scripts are read; nothing is run.
 func (d *Doc) SQLFor(dialect string, keywords ...string) ([]string, error) {
+	if err := checkTarget(dialect); err != nil {
+		return nil, err
+	}
 	var out []string
 	for _, k := range []string{"sql-pre-data", "sql-post-data", "sql-dql"} {
 		if len(keywords) > 0 && !slices.Contains(keywords, k) {
@@ -1189,6 +1214,9 @@ func (d *Doc) ScriptInSchemas(dialect string) (*Script, error) { return d.script
 func (d *Doc) Script(dialect string) (*Script, error) { return d.script(dialect, false) }
 
 func (d *Doc) script(dialect string, schemas bool) (*Script, error) {
+	if err := checkTarget(dialect); err != nil {
+		return nil, err
+	}
 	r, err := rulesFor(dialect)
 	if err != nil {
 		return nil, err
@@ -1219,7 +1247,7 @@ func (d *Doc) script(dialect string, schemas bool) (*Script, error) {
 	for _, t := range d.Tables {
 		sql, ok := own[t.Position]
 		if t.Name != "" {
-			all = append(all, r.newTable(t, schemas))
+			all = append(all, r.newTable(t, dialect, schemas))
 			byName[t.Name] = all[len(all)-1]
 			made[t.Name] = ok
 		} else if ok {
@@ -1313,7 +1341,7 @@ func (s *Script) Statements() iter.Seq2[string, error] {
 			if t == nil {
 				continue
 			}
-			goOn, err := r.insert(r.newTable(t, s.Schemas), baseOf(s.Dialect), each)
+			goOn, err := r.insert(r.newTable(t, s.Dialect, s.Schemas), baseOf(s.Dialect), each)
 			if err != nil {
 				yield("", err)
 				return

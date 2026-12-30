@@ -119,7 +119,7 @@ func (m *Map[V]) UnmarshalJSON(data []byte) error {
 
 // Attrs are the keys of a system line as they are written: name=amount null=NA null=-.
 //
-// A key that may be repeated (null, true, false, sql-type) has all its values, any other has one. The zero value is
+// A key that may be repeated (null, true, false) has all its values, any other has one. The zero value is
 // empty and ready to use. A copy shares the content: see [Attrs.Clone].
 type Attrs struct {
 	m Map[[]string]
