@@ -1,333 +1,201 @@
 package txtab
 
 import (
-	"fmt"
-	"math/big"
+	"cmp"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
-	describeDelims = []string{",", "\t", ";", "|"}
-	delimToName    = map[string]string{",": "comma", "\t": "tab", ";": "semicolon", "|": "pipe"}
-	reInt          = regexp.MustCompile(`^-?\d+$`)
-	reDec          = regexp.MustCompile(`^-?\d+\.\d+$`)
-	reFloat        = regexp.MustCompile(`^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)$`)
-	reDate         = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	reDatetime     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$`)
-	reBool         = regexp.MustCompile(`(?i)^(?:true|false)$`)
-	reNonName      = regexp.MustCompile(`[^A-Za-z0-9_]+`)
+	guessedTypes = []string{"int", "long", "decimal", "double", "boolean", "date", "datetime", "datetimetz", "time", "uuid"}
+	// guessedNulls stand for a missing value in many exports. One is taken for it only when all the other values are of
+	// one type.
+	guessedNulls = []string{"NULL", "null", "NA", "N/A", `\N`, "NaN", "None", "-"}
 )
 
-func guessDelimiter(lines []string) string {
-	best, bestScore := ",", -1
-	for _, d := range describeDelims {
-		var counts []int
-		for i, l := range lines {
-			if i >= 20 {
-				break
+var (
+	notInNames = regexp.MustCompile(`[^A-Za-z0-9_]+`)
+	leadsZero  = regexp.MustCompile(`\A-?0[0-9]`)
+)
+
+// Identifier makes a valid name for a column or a table called name, not one of used, and adds it there.
+func Identifier(name string, used map[string]bool) string {
+	if !fits("identifier", name) {
+		ascii := strings.Map(func(c rune) rune {
+			if c >= utf8.RuneSelf {
+				return -1
 			}
-			f, err := SplitRecord(l, d, `"`)
-			if err != nil {
-				counts = append(counts, 0)
-			} else {
-				counts = append(counts, len(f))
-			}
-		}
-		if len(counts) == 0 || counts[0] < 2 {
-			continue
-		}
-		same := 0
-		for _, c := range counts {
-			if c == counts[0] {
-				same++
-			}
-		}
-		if score := same*100 + counts[0]; score > bestScore {
-			best, bestScore = d, score
+			return c
+		}, norm.NFKD.String(name))
+		if name = strings.Trim(notInNames.ReplaceAllString(ascii, "_"), "_"); name == "" {
+			name = "column_" + strconv.Itoa(len(used))
+		} else if isDigit(name[0]) {
+			name = "column_" + name
 		}
 	}
-	return best
-}
-
-func all(vs []string, f func(string) bool) bool {
-	for _, v := range vs {
-		if !f(v) {
-			return false
-		}
-	}
-	return true
-}
-
-// InferType guesses a column type from its values (nulls ignored).
-func InferType(values []string) string {
-	var vs []string
-	for _, v := range values {
-		if v != "" {
-			vs = append(vs, v)
-		}
-	}
-	switch {
-	case len(vs) == 0:
-		return "string"
-	case all(vs, reInt.MatchString):
-		if all(vs, func(v string) bool {
-			n, err := strconv.ParseInt(v, 10, 64)
-			return err == nil && n >= -2147483648 && n <= 2147483647
-		}) {
-			return "int"
-		}
-		return "long"
-	case all(vs, func(v string) bool { return reInt.MatchString(v) || reDec.MatchString(v) }):
-		return "decimal"
-	case all(vs, func(v string) bool { return reInt.MatchString(v) || reDec.MatchString(v) || reFloat.MatchString(v) }):
-		return "double"
-	case all(vs, reBool.MatchString):
-		return "boolean"
-	case all(vs, reDate.MatchString):
-		return "date"
-	case all(vs, reDatetime.MatchString):
-		return "datetime"
-	}
-	return "string"
-}
-
-func decimalSum(vs []string) string {
-	sum := new(big.Rat)
-	scale := 0
-	for _, v := range vs {
-		if k := strings.IndexByte(v, '.'); k >= 0 && len(v)-k-1 > scale {
-			scale = len(v) - k - 1
-		}
-		r, _ := new(big.Rat).SetString(v)
-		sum.Add(sum, r)
-	}
-	return sum.FloatString(scale)
-}
-
-func columnName(h string, k int, used map[string]bool) string {
-	var b strings.Builder
-	for _, r := range h {
-		if r < 0x80 {
-			b.WriteRune(r)
-		} else if unicode.IsSpace(r) {
-			b.WriteByte(' ')
-		}
-	}
-	n := strings.ToLower(strings.Trim(reNonName.ReplaceAllString(b.String(), "_"), "_"))
-	if n == "" || !((n[0] >= 'a' && n[0] <= 'z') || n[0] == '_') {
-		if n == "" {
-			n = "col_" + itoa(k)
-		} else {
-			n = "col_" + n
-		}
-	}
-	out := n
+	out := name
 	for i := 2; used[out]; i++ {
-		out = fmt.Sprintf("%s_%d", n, i)
+		out = name + "_" + strconv.Itoa(i)
 	}
 	used[out] = true
 	return out
 }
 
-func quoteIfNeeded(v, delim string) string {
-	if strings.Contains(v, delim) || strings.Contains(v, `"`) || v != strings.TrimSpace(v) {
-		return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
-	}
-	return v
-}
-
-func kvValue(v string) string {
-	if v == "" || strings.ContainsAny(v, " \t\"") {
-		return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
-	}
-	return v
-}
-
-// DescribeCSV describes a plain CSV/TSV text as Text Tables: inferred types, aggregates, the data inline.
-func DescribeCSV(text, fileName string) (string, error) {
-	lines := fileLines(strings.TrimPrefix(text, "\ufeff"))
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) == 0 {
-		return "", fmt.Errorf("the file is empty")
-	}
-	delim := guessDelimiter(lines)
-	var rows [][]string
-	for i, l := range lines {
-		f, err := SplitRecord(l, delim, `"`)
-		if err != nil {
-			return "", fmt.Errorf("line %d: a quoted value continues on the next line; Text Tables records are single-line", i+1)
-		}
-		rows = append(rows, f)
-	}
-	header, rows := rows[0], rows[1:]
-	width := len(header)
-	for i, r := range rows {
-		if len(r) != width {
-			return "", fmt.Errorf("line %d has %d fields, the header has %d", i+2, len(r), width)
-		}
-	}
-	type col struct {
-		name, title, typ string
-		values           []string
-	}
-	used := map[string]bool{}
-	cols := make([]col, width)
-	for k, h := range header {
-		vals := make([]string, len(rows))
-		for i, r := range rows {
-			vals[i] = r[k]
-		}
-		name := columnName(h, k, used)
-		title := ""
-		if h != name {
-			title = h
-		}
-		cols[k] = col{name, title, InferType(vals), vals}
-	}
-	needsQuote := false
-	var raw []string
-	for _, r := range append([][]string{header}, rows...) {
-		for _, v := range r {
-			needsQuote = needsQuote || strings.Contains(v, delim) || strings.Contains(v, `"`)
-		}
-		raw = append(raw, strings.Join(r, delim))
-	}
-	P := "#"
-	for _, cand := range []string{"#", "##", "%%", "//", ";;"} {
-		ok := !strings.Contains(cand, delim)
-		for _, l := range raw {
-			ok = ok && l != cand && !strings.HasPrefix(l, cand+" ")
-		}
-		if ok {
-			P = cand
+// guessDelim gives the delimiter with the most fields, the same number in every record of the beginning.
+func guessDelim(text string) string {
+	const sample = 1 << 16 // characters
+	n := 0
+	for i := range text {
+		if n++; n > sample {
+			text = text[:i]
+			if end := strings.LastIndexByte(text, '\n'); end >= 0 {
+				text = text[:end+1]
+			}
 			break
 		}
 	}
-	base := fileName
-	if k := strings.LastIndex(base, "."); k > 0 {
-		base = base[:k]
-	}
-	table := strings.Trim(reNonName.ReplaceAllString(base, "_"), "_")
-	if table == "" {
-		table = "data"
-	}
-	if table[0] >= '0' && table[0] <= '9' {
-		table = "_" + table
-	}
-	if !reName.MatchString(table) {
-		table = "data"
-	}
-	var out []string
-	q := ""
-	if needsQuote {
-		q = " quote=double"
-	}
-	out = append(out,
-		fmt.Sprintf("%s texttables=0.1 delim=%s%s", P, delimToName[delim], q),
-		fmt.Sprintf("%s meta-source %s", P, fileName),
-		fmt.Sprintf("%s meta-tool txtab-golang", P),
-		fmt.Sprintf("%s table name=%s rows=%d columns=%d", P, table, len(rows), width))
-	for _, c := range cols {
-		t := ""
-		if c.title != "" {
-			t = " title=" + kvValue(c.title)
-		}
-		out = append(out, fmt.Sprintf("%s column name=%s%s type=%s", P, c.name, t, c.typ))
-	}
-	nonNull := func(c col) []string {
-		var vs []string
-		for _, v := range c.values {
-			if v != "" {
-				vs = append(vs, v)
+	best, most := "comma", 1
+	for name, d := range core().Names.Delim.All() {
+		width := 0
+		err := csvRecords(text, rune(d), '"', func(_ int, fields []string) *Diagnostic {
+			if width == 0 {
+				width = len(fields)
 			}
-		}
-		return vs
-	}
-	agg := func(name string, f func(c col) string) {
-		vals := make([]string, len(cols))
-		any := false
-		for i, c := range cols {
-			vals[i] = quoteIfNeeded(f(c), delim)
-			any = any || vals[i] != ""
-		}
-		if any {
-			out = append(out, fmt.Sprintf("%s agg-%s %s", P, name, strings.Join(vals, delim)))
-		}
-	}
-	exact := set("int", "long", "decimal")
-	numeric := set("int", "long", "decimal", "double")
-	byFloat := func(vs []string) []string {
-		s := append([]string{}, vs...)
-		sort.SliceStable(s, func(i, j int) bool {
-			a, _ := strconv.ParseFloat(s[i], 64)
-			b, _ := strconv.ParseFloat(s[j], 64)
-			return a < b
+			if width != len(fields) {
+				return failure("record-arity-mismatch", 0, "")
+			}
+			return nil
 		})
-		return s
-	}
-	agg("count-nonnull", func(c col) string { return itoa(len(nonNull(c))) })
-	agg("count-null", func(c col) string { return itoa(len(c.values) - len(nonNull(c))) })
-	agg("count-distinct", func(c col) string {
-		seen := map[string]bool{}
-		for _, v := range nonNull(c) {
-			seen[v] = true
-		}
-		return itoa(len(seen))
-	})
-	agg("sum", func(c col) string {
-		if !exact[c.typ] || len(nonNull(c)) == 0 {
-			return ""
-		}
-		return decimalSum(nonNull(c))
-	})
-	agg("min", func(c col) string {
-		if !numeric[c.typ] || len(nonNull(c)) == 0 {
-			return ""
-		}
-		return byFloat(nonNull(c))[0]
-	})
-	agg("max", func(c col) string {
-		if !numeric[c.typ] || len(nonNull(c)) == 0 {
-			return ""
-		}
-		s := byFloat(nonNull(c))
-		return s[len(s)-1]
-	})
-	lenAgg := func(min bool) func(c col) string {
-		return func(c col) string {
-			vs := nonNull(c)
-			if c.typ != "string" || len(vs) == 0 {
-				return ""
-			}
-			best := utf8.RuneCountInString(vs[0])
-			for _, v := range vs[1:] {
-				n := utf8.RuneCountInString(v)
-				if (min && n < best) || (!min && n > best) {
-					best = n
-				}
-			}
-			return itoa(best)
+		if err == nil && width > most {
+			best, most = name, width
 		}
 	}
-	agg("len-min", lenAgg(true))
-	agg("len-max", lenAgg(false))
-	for _, r := range append([][]string{header}, rows...) {
-		vals := make([]string, len(r))
-		for i, v := range r {
-			if needsQuote {
-				vals[i] = quoteIfNeeded(v, delim)
-			} else {
-				vals[i] = v
+	return best
+}
+
+// infer gives the type and the null marker of some values, "" when there is nothing to say.
+func infer(values map[string]bool) (typ, null string) {
+	delete(values, "")
+	if len(values) == 0 {
+		return "", ""
+	}
+	all := slices.Collect(maps.Keys(values))
+	for _, marker := range append([]string{""}, guessedNulls...) {
+		if marker != "" && !values[marker] {
+			continue
+		}
+		some := slices.DeleteFunc(slices.Clone(all), func(v string) bool { return v == marker })
+		if len(some) == 0 {
+			continue
+		}
+		every := func(f func(string) bool) bool {
+			return !slices.ContainsFunc(some, func(v string) bool { return !f(v) })
+		}
+		if !every(func(v string) bool { return !leadsZero.MatchString(v) || strings.ContainsAny(v[1:], "-:T") }) {
+			break // codes with leading zeros are not numbers
+		}
+		for _, name := range guessedTypes {
+			if name == "boolean" && every(func(v string) bool { return v == "0" || v == "1" }) {
+				continue
+			}
+			if t, _ := ParseType(name); every(t.fitter(new(Attrs))) {
+				return name, marker
 			}
 		}
-		out = append(out, strings.Join(vals, delim))
+	}
+	return "string", ""
+}
+
+// Describe gives the text of a .txtab for a CSV file next to it, called fileName: the columns, their types, the number
+// of records. The CSV is not changed. The encoding is UTF-8 when it is ""; the delimiter (a character, or comma, tab,
+// semicolon, pipe) is guessed when it is "".
+func Describe(data []byte, fileName, encoding, delim string) (string, error) {
+	label := orElse(encoding, "utf-8")
+	text, known, valid, marked := decode(data, label)
+	if !known {
+		return "", refuse("the encoding %s is not known", label)
+	}
+	if !valid {
+		return "", refuse("not %s: name the encoding", label)
+	}
+	if marked || slices.Contains(core().Kinds["encoding"].UTF8Labels, strings.ToLower(strings.TrimSpace(encoding))) {
+		encoding = ""
+	}
+	if delim == "" {
+		delim = guessDelim(text)
+	}
+	if !fits("delim", delim) {
+		return "", refuse("%s is no delimiter", delim)
+	}
+	character := first(delim)
+	if d, ok := core().Names.Delim.Lookup(delim); ok {
+		character = rune(d)
+	}
+	var header []string
+	var values []map[string]bool
+	count := 0
+	err := csvRecords(text, character, '"', func(line int, fields []string) *Diagnostic {
+		if header == nil {
+			header = fields
+			for range fields {
+				values = append(values, map[string]bool{})
+			}
+			return nil
+		}
+		if len(fields) != len(header) {
+			return failure("record-arity-mismatch", line, strconv.Itoa(len(fields))+" instead of "+strconv.Itoa(len(header)))
+		}
+		count++
+		for i, f := range fields {
+			values[i][f] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return "", refuse("%s", err.Error())
+	}
+	if header == nil {
+		return "", refuse("the file is empty")
+	}
+	if len(slices.Compact(slices.Sorted(slices.Values(header)))) != len(header) {
+		return "", refuse("two columns have the same header")
+	}
+	stem := fileName
+	if i := strings.LastIndexByte(fileName, '.'); i >= 0 {
+		stem = fileName[:i]
+	}
+	a := NewAttrs("name", Identifier(stem, map[string]bool{}), "reference", fileName, "delim", delim)
+	if encoding != "" {
+		a.Set("encoding", encoding)
+	}
+	a.Set("rows", strconv.Itoa(count))
+	table, wrong := systemLine("table", &a)
+	out := []string{"# texttables=1", table}
+	used := map[string]bool{}
+	for i, h := range header {
+		a := NewAttrs("name", Identifier(h, used))
+		if h != a.Get("name") {
+			a.Set("title", h)
+		}
+		typ, null := infer(values[i])
+		if typ != "" {
+			a.Set("type", typ)
+		}
+		if null != "" {
+			a.Set("null", null)
+		}
+		s, err := systemLine("column", &a)
+		wrong = cmp.Or(wrong, err)
+		out = append(out, s)
+	}
+	if wrong != nil {
+		return "", wrong
 	}
 	return strings.Join(out, "\n") + "\n", nil
 }

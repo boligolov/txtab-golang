@@ -1,424 +1,589 @@
-package txtab
-
-// Runs the shared corpus (texttables/fixtures, fixtures/README.md). The manifest is read from fixtures.json, the
-// JSON mirror of fixtures.yaml, so the tests need no YAML library. The corpus is found at $TXTAB_FIXTURES, else
-// ../texttables/fixtures next to this repository.
+package txtab_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	txtab "github.com/boligolov/txtab-golang"
 )
 
-func fixturesRoot() string {
-	if r := os.Getenv("TXTAB_FIXTURES"); r != "" {
-		return r
+// The shared fixtures of the specification: TXTAB_SPEC, or the repository next to this one.
+
+func spec(t testing.TB) string {
+	at := os.Getenv("TXTAB_SPEC")
+	if at == "" {
+		at = filepath.Join("..", "texttables")
 	}
-	return filepath.Join("..", "texttables", "fixtures")
+	if _, err := os.Stat(filepath.Join(at, "fixtures", "core")); err != nil {
+		t.Fatalf("no fixtures in %s: set TXTAB_SPEC to a copy of github.com/boligolov/txtab", at)
+	}
+	return at
 }
 
-type manifest struct {
-	ErrorKinds []string         `json:"error_kinds"`
-	Entries    []map[string]any `json:"entries"`
-}
+type object = map[string]any
 
-func loadManifest(t *testing.T) manifest {
-	b, err := os.ReadFile(filepath.Join(fixturesRoot(), "fixtures.json"))
+// each runs a check on every fixture of a suite.
+func each(t *testing.T, suite string, check func(t *testing.T, e object, path string)) {
+	at := filepath.Join(spec(t), "fixtures", suite)
+	data, err := os.ReadFile(filepath.Join(at, "fixtures.json"))
 	if err != nil {
-		t.Skipf("fixtures not found (%v); set TXTAB_FIXTURES", err)
-	}
-	var m manifest
-	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	return m
-}
-
-func js(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func sortedCodes(ds []Diagnostic, sev Severity) []string {
-	out := []string{}
-	for _, d := range ds {
-		if d.Severity == sev {
-			out = append(out, d.Code)
-		}
+	var all struct{ Entries []object }
+	if err := json.Unmarshal(data, &all); err != nil || len(all.Entries) == 0 {
+		t.Fatal("no entries", err)
 	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedAny(v any) []string {
-	out := []string{}
-	for _, x := range v.([]any) {
-		out = append(out, x.(string))
-	}
-	sort.Strings(out)
-	return out
-}
-
-func optInt(n int) any {
-	if n < 0 {
-		return nil
-	}
-	return n
-}
-
-func optStr(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
-}
-
-func TestErrorKindsMatchRegistry(t *testing.T) {
-	m := loadManifest(t)
-	var reg []string
-	for c := range Codes {
-		reg = append(reg, c)
-	}
-	sort.Strings(reg)
-	kinds := append([]string{}, m.ErrorKinds...)
-	sort.Strings(kinds)
-	if js(reg) != js(kinds) {
-		t.Errorf("registry %v\nmanifest %v", reg, kinds)
-	}
-}
-
-func TestFixtures(t *testing.T) {
-	m := loadManifest(t)
-	root := fixturesRoot()
-	for _, e := range m.Entries {
+	for _, e := range all.Entries {
 		if e["superseded_by"] != nil {
 			continue
 		}
 		id := e["id"].(string)
 		t.Run(id, func(t *testing.T) {
-			if gap := checkFixture(t, root, id, e); gap != "" {
-				t.Skip(gap)
-			}
+			t.Parallel()
+			check(t, e, filepath.Join(at, filepath.FromSlash(id)))
 		})
 	}
 }
 
-// checkFixture reports mismatches with t.Errorf and returns a non-empty gap when the fixture needs a missing feature.
-func checkFixture(t *testing.T, root, id string, e map[string]any) string {
-	x, _ := e["expect"].(map[string]any)
-	if x == nil {
-		x = map[string]any{}
+// plain gives a value as JSON has it.
+func plain(t *testing.T, v any) (out any) {
+	data, err := json.Marshal(v)
+	if err == nil {
+		err = json.Unmarshal(data, &out)
 	}
-	eq := func(what string, got, want any) {
-		t.Helper()
-		if js(got) != js(want) {
-			t.Errorf("%s: got %s, want %s", what, js(got), js(want))
-		}
-	}
-	path := filepath.Join(root, filepath.FromSlash(id))
-	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := DirSource{Base: filepath.Dir(path)}
-	var doc *Doc
-	var src Source = dir
-	var comment *CommentInfo
-	opened := map[int]*OpenResult{}
-	if strings.HasPrefix(id, "archive/") {
-		r := ParseArchive(data, filepath.Base(path), dir)
-		if r.Gap != "" {
-			return r.Gap
-		}
-		doc, src, comment = r.Doc, r.Source, &r.Comment
-		for k, v := range r.Opened {
-			opened[k] = v
-		}
-	} else {
-		doc = Parse(data)
+	return out
+}
+
+func same(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if got, want = plain(t, got), plain(t, want); !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: %v instead of %v", what, got, want)
 	}
-	defer func() {
-		if t.Failed() && doc.Error != nil {
-			t.Logf("parser: %s", doc.Error)
+}
+
+func texts(v any) []string {
+	switch v := v.(type) {
+	case nil:
+		return []string{}
+	case string:
+		return []string{v}
+	case []any:
+		out := []string{}
+		for _, x := range v {
+			out = append(out, x.(string))
 		}
-	}()
+		return out
+	}
+	panic(fmt.Sprintf("%T", v))
+}
+
+func sorted(all []string) []string {
+	slices.Sort(all)
+	return append([]string{}, all...)
+}
+
+func orNull(v any, there bool) any {
+	if there {
+		return v
+	}
+	return nil
+}
+
+func load(t *testing.T, path string, extensions []string) *txtab.Doc {
+	d, err := (&txtab.Reader{Extensions: extensions}).Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func sameAttrs(t *testing.T, a *txtab.Attrs, want any) {
+	t.Helper()
+	for k, v := range want.(object) {
+		if _, ok := v.([]any); ok {
+			same(t, k, append([]string{}, a.Values(k)...), v)
+		} else {
+			got, ok := a.Lookup(k)
+			same(t, k, orNull(got, ok), v)
+		}
+	}
+}
+
+// sameSome compares the entries that want names; all of them when it is empty.
+func sameSome(t *testing.T, what string, got *txtab.Map[string], want any) {
+	t.Helper()
+	if len(want.(object)) == 0 {
+		same(t, what, got, want)
+	}
+	for k, v := range want.(object) {
+		x, ok := got.Lookup(k)
+		same(t, what+" "+k, orNull(x, ok), v)
+	}
+}
+
+func checkDoc(t *testing.T, e object, d *txtab.Doc) {
+	x := e["expect"].(object)
 	if x["recognized"] == false {
-		eq("recognized", doc.Recognized, false)
-		return ""
+		same(t, "recognized", d.Recognized, false)
+		return
 	}
-	eq("recognized", doc.Recognized, true)
-	if v, ok := x["parse"]; ok {
-		got := "fail"
-		if doc.OK {
-			got = "ok"
+	if x["parse"] == "fail" {
+		if d.Error == nil {
+			t.Fatalf("no error instead of %v", x["error_kind"])
 		}
-		eq("parse", got, v)
+		same(t, "error", d.Error.Code, x["error_kind"])
+		return
 	}
-	if v, ok := x["error_kind"]; ok {
-		var got any
-		if doc.Error != nil {
-			got = doc.Error.Code
+	if d.Error != nil {
+		t.Fatal(d.Error)
+	}
+	codes := func(keep func(*txtab.Diagnostic) bool) []string {
+		var out []string
+		for _, x := range d.Diagnostics {
+			if keep(x) {
+				out = append(out, x.Code)
+			}
 		}
-		eq("error_kind", got, v)
+		return sorted(out)
 	}
-	if v, ok := x["warnings"]; ok {
-		eq("warnings", sortedCodes(doc.Diagnostics, Warn), sortedAny(v))
+	if w, ok := x["warnings"]; ok {
+		same(t, "warnings", codes(func(x *txtab.Diagnostic) bool { return x.Severity() == txtab.Warn }), sorted(texts(w)))
 	}
-	if v, ok := x["verify"]; ok {
-		got := "fail"
-		if VerifyOK(doc) {
-			got = "ok"
-		}
-		eq("verify", got, v)
+	same(t, "verify_errors", codes((*txtab.Diagnostic).ValidatorOnly), sorted(texts(x["verify_errors"])))
+	same(t, "verified", d.Verified(), x["verify"] == nil || x["verify"] == "ok")
+	if v, ok := x["version"]; ok {
+		same(t, "version", d.Version, v)
 	}
-	if v, ok := x["tables_read"]; ok {
-		eq("tables_read", len(doc.Tables), v)
-	}
-	for _, k := range []struct {
-		key string
-		got string
-	}{{"prefix", doc.Prefix}, {"version", doc.Version}, {"encoding", doc.Encoding}} {
-		if v, ok := x[k.key]; ok {
-			eq(k.key, k.got, v)
-		}
-	}
-	if fl, ok := x["first_line"].(map[string]any); ok {
-		for k, v := range fl {
-			eq("first_line."+k, doc.FirstLine[k], v)
-		}
+	if v, ok := x["first_line"]; ok {
+		sameAttrs(t, &d.FirstLine, v)
 	}
 	if v, ok := x["meta"]; ok {
-		eq("meta", doc.Meta, v)
+		sameSome(t, "meta", &d.Meta, v)
 	}
 	if v, ok := x["notes"]; ok {
-		var got []map[string]string
-		for _, n := range doc.Notes {
-			got = append(got, map[string]string{"target": n.Target})
+		want := v.([]any)
+		if len(d.Notes) != len(want) {
+			t.Fatalf("%d notes instead of %d", len(d.Notes), len(want))
 		}
-		eq("notes", got, v)
-	}
-
-	if doc.OK && src != nil {
-		for _, tb := range doc.Tables {
-			if tb.Reference != "" && opened[tb.Index] == nil {
-				opened[tb.Index] = OpenTable(tb, src)
-			}
-		}
-		for _, r := range opened {
-			if r.Gap != "" {
-				return r.Gap
-			}
+		for i, n := range d.Notes {
+			checkNote(t, n, want[i].(object))
 		}
 	}
-
+	if v, ok := x["sql"]; ok {
+		all := []object{}
+		for _, s := range d.SQL {
+			o := object{"table": orNull(s.Table, s.Table >= 0), "keyword": s.Keyword, "dialect": s.Dialect}
+			if s.Script != "" {
+				o["reference"] = s.Script
+			} else {
+				o["statement"] = s.Statement
+			}
+			all = append(all, o)
+		}
+		same(t, "sql", all, v)
+	}
+	if v, ok := x["table_count"]; ok {
+		same(t, "table_count", len(d.Tables), v)
+	}
 	tables, _ := x["tables"].([]any)
-	for k, w := range tables {
-		want := w.(map[string]any)
-		p := fmt.Sprintf("tables[%d]", k)
-		if k >= len(doc.Tables) {
-			t.Errorf("%s missing", p)
-			continue
-		}
-		tb := doc.Tables[k]
-		physical := 0
-		for _, c := range tb.Columns {
-			if c.Physical() {
-				physical++
-			}
-		}
-		simple := map[string]any{
-			"name": optStr(tb.Name), "rows": tb.Rows, "rows_read": optInt(tb.RowsRead), "storage": tb.Storage,
-			"reference": optStr(tb.Reference), "columns": physical, "delim": tb.Delim, "encoding": tb.Encoding,
-			"header": strconv.Itoa(tb.Header), "data_size": optInt(tb.DataSize),
-		}
-		for key, v := range want {
-			if s, ok := simple[key]; ok {
-				eq(p+"."+key, s, v)
-				continue
-			}
-			sub, _ := v.(map[string]any)
-			switch key {
-			case "meta":
-				if len(sub) == 0 {
-					eq(p+".meta", tb.Meta, map[string]string{})
-				}
-				for mk, mv := range sub {
-					eq(p+".meta."+mk, tb.Meta[mk], mv)
-				}
-			case "aggregates":
-				for a, vals := range sub {
-					eq(p+".aggregates."+a, tb.Aggregates[a], vals)
-				}
-			case "computed":
-				var virt, mat []string
-				for _, c := range tb.Columns {
-					if c.Computed && c.Materialized {
-						mat = append(mat, c.Name)
-					} else if c.Computed {
-						virt = append(virt, c.Name)
-					}
-				}
-				if w, ok := sub["virtual"]; ok {
-					eq(p+".computed.virtual", virt, w)
-				}
-				if w, ok := sub["materialized"]; ok {
-					eq(p+".computed.materialized", mat, w)
-				}
-			case "charts":
-				var types, engines []string
-				for _, c := range tb.Charts {
-					if c.Engine == "" {
-						types = append(types, c.Type)
-					} else {
-						engines = append(engines, c.Engine)
-					}
-				}
-				if w, ok := sub["count"]; ok {
-					eq(p+".charts.count", len(tb.Charts), w)
-				}
-				if w, ok := sub["types"]; ok {
-					eq(p+".charts.types", types, w)
-				}
-				if w, ok := sub["engines"]; ok {
-					eq(p+".charts.engines", engines, w)
-				}
-			case "notes":
-				var targets, texts []string
-				var rows []any
-				for _, n := range tb.Notes {
-					targets = append(targets, n.Target)
-					texts = append(texts, n.Text)
-					rows = append(rows, optInt(n.ResolvedRow))
-				}
-				if w, ok := sub["count"]; ok {
-					eq(p+".notes.count", len(tb.Notes), w)
-				}
-				if w, ok := sub["targets"]; ok {
-					eq(p+".notes.targets", targets, w)
-				}
-				if w, ok := sub["resolved_rows"]; ok {
-					eq(p+".notes.resolved_rows", rows, w)
-				}
-				if w, ok := sub["texts"]; ok {
-					eq(p+".notes.texts", texts, w)
-				}
-			case "links":
-				if w, ok := sub["count"]; ok {
-					eq(p+".links.count", len(tb.Links), w)
-				}
-			default:
-				t.Errorf("%s.%s: the runner does not check this field", p, key)
-			}
+	if len(d.Tables) < len(tables) {
+		t.Fatalf("%d tables", len(d.Tables))
+	}
+	for i, want := range tables {
+		for k, v := range want.(object) {
+			checkTable(t, d.Tables[i], k, v)
 		}
 	}
+}
 
-	if sq, ok := x["sql"].(map[string]any); ok {
-		for sec, n := range sq {
-			count := 0
-			for _, l := range doc.SQL {
-				if l.Section == strings.ReplaceAll(sec, "_", "-") {
-					count++
-				}
-			}
-			eq("sql."+sec, count, n)
-		}
-	}
-	if ap, ok := x["apply"].(map[string]any); ok {
-		a := ApplySQL(doc, ap["target"].(string), false, "", src)
-		if w, ok := ap["order"]; ok {
-			got := []int{}
-			for _, l := range a.Lines() {
-				got = append(got, l.Line)
-			}
-			eq("apply.order", got, w)
-		}
-		if w, ok := ap["warnings"]; ok {
-			eq("apply.warnings", sortedCodes(a.Warnings, Warn), sortedAny(w))
-		}
-		if w, ok := ap["references"]; ok {
-			refs := append([]string{}, a.References...)
-			eq("apply.references", refs, w)
-		}
-	}
-	if op, ok := x["open"].(map[string]any); ok {
-		for key, w := range op {
-			want := w.(map[string]any)
-			tb := doc.Table(key)
-			if tb == nil {
-				if n, err := strconv.Atoi(key); err == nil && n < len(doc.Tables) {
-					tb = doc.Tables[n]
-				}
-			}
-			if tb == nil {
-				t.Errorf("open.%s: no such table", key)
+func checkNote(t *testing.T, n *txtab.Note, want object) {
+	for k, v := range want {
+		switch k {
+		case "table":
+			same(t, k, orNull(n.Table, n.Table >= 0), v)
+			continue
+		case "text":
+			same(t, k, n.Text, v)
+			continue
+		case "row":
+			if _, written := v.(string); !written {
+				same(t, k, orNull(n.Row, n.Row >= 0), v)
 				continue
 			}
-			r := opened[tb.Index]
-			if r == nil {
-				t.Errorf("open.%s: not opened", key)
+		}
+		if _, ok := v.([]any); !ok {
+			got, there := n.Keys.Lookup(k)
+			same(t, k, orNull(got, there), v)
+		} else {
+			same(t, k, n.Keys.Values(k), v)
+		}
+	}
+}
+
+func checkTable(t *testing.T, got *txtab.Table, k string, v any) {
+	column := func(name string) *txtab.Column {
+		c := got.Column(name)
+		if p, err := strconv.Atoi(name); c == nil && err == nil {
+			c = got.ColumnAt(p)
+		}
+		if c == nil {
+			t.Fatalf("no column %s", name)
+		}
+		return c
+	}
+	sets := func(all [][]string) [][]string { return append([][]string{}, all...) }
+	parts, _ := v.(object)
+	switch k {
+	case "records":
+		for i, want := range parts {
+			n, _ := strconv.Atoi(i)
+			same(t, "record "+i, got.Records[n], want)
+		}
+	case "bindings":
+		for name, want := range parts {
+			p := column(name).Position
+			same(t, "binding "+name, orNull(p, p >= 0), want)
+		}
+	case "attrs":
+		for name, want := range parts {
+			sameAttrs(t, &column(name).Attrs, want)
+		}
+	case "parsed":
+		for name, want := range parts {
+			all := []any{}
+			for _, p := range column(name).Parsed {
+				if p.Parts != nil {
+					all = append(all, p.Parts)
+				} else {
+					all = append(all, p.Value)
+				}
+			}
+			same(t, "parsed "+name, all, want)
+		}
+	case "meta":
+		sameSome(t, k, &got.Meta, v)
+	case "name":
+		same(t, k, orNull(got.Name, got.Name != ""), v)
+	case "rows":
+		same(t, k, orNull(got.Rows, got.Rows >= 0), v)
+	case "rows_read":
+		same(t, k, orNull(len(got.Records), got.Read), v)
+	case "header":
+		same(t, k, got.Header, v == 1.0)
+	case "header_cells":
+		same(t, k, got.HeaderCells, v)
+	case "primary_key":
+		same(t, k, got.PrimaryKey, v)
+	case "unique":
+		same(t, k, sets(got.Unique), v)
+	case "index":
+		same(t, k, sets(got.Index), v)
+	case "labels":
+		same(t, k, got.Labels, v)
+	case "links":
+		same(t, k, got.Links, v)
+	case "foreign_keys":
+		var have, want []string
+		for _, f := range got.ForeignKeys {
+			have = append(have, fmt.Sprint(f.Columns, f.Table, f.Target, orNull(f.OnDelete, f.OnDelete != "")))
+		}
+		for _, x := range v.([]any) {
+			f := x.(object)
+			want = append(want, fmt.Sprint(f["columns"], f["table"], f["target"], f["on_delete"]))
+		}
+		same(t, k, sorted(have), sorted(want))
+	default:
+		t.Errorf("the runner does not check %s", k)
+	}
+}
+
+func TestCore(t *testing.T) {
+	each(t, "core", func(t *testing.T, e object, path string) { checkDoc(t, e, load(t, path, []string{})) })
+}
+
+func TestCoreWithAllExtensions(t *testing.T) {
+	each(t, "core", func(t *testing.T, e object, path string) { checkDoc(t, e, load(t, path, nil)) })
+}
+
+func TestExtensions(t *testing.T) {
+	each(t, "extensions", func(t *testing.T, e object, path string) { checkDoc(t, e, load(t, path, texts(e["extensions"]))) })
+}
+
+// An extension never changes what the core reads.
+func TestExtensionsChangeNoRecords(t *testing.T) {
+	each(t, "extensions", func(t *testing.T, e object, path string) {
+		if strings.HasSuffix(path, ".zip") {
+			return
+		}
+		core, all := load(t, path, []string{}), load(t, path, nil)
+		if !core.OK() {
+			t.Fatal(core.Error)
+		}
+		for i, a := range core.Tables {
+			if b := all.Tables[i]; b.Keys.Get("storage") != "columns" && !reflect.DeepEqual(a.Records, b.Records) {
+				t.Error("other records")
+			}
+		}
+	})
+}
+
+func TestVocabulariesAreThoseOfTheSpecification(t *testing.T) {
+	for _, name := range []string{"core.json", "extensions.json", "ddl.json"} {
+		own, err1 := os.ReadFile(filepath.Join("data", name))
+		its, err2 := os.ReadFile(filepath.Join(spec(t), "spec", name))
+		if err1 != nil || err2 != nil || !bytes.Equal(bytes.ReplaceAll(own, []byte("\r"), nil), bytes.ReplaceAll(its, []byte("\r"), nil)) {
+			t.Errorf("copy spec/%s to data", name)
+		}
+	}
+}
+
+func sameFile(t *testing.T, got []byte, path string) {
+	t.Helper()
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s:\n%s\n--- instead of\n%s", filepath.Base(path), got, want)
+	}
+}
+
+func TestSQL(t *testing.T) {
+	all := txtab.Dialects()
+	same(t, "dialects", len(all), 8)
+	each(t, "sql", func(t *testing.T, e object, path string) {
+		d := load(t, path, nil)
+		has := func(list, db string) bool { return slices.Contains(texts(e[list]), db) }
+		for _, db := range all {
+			s, err := d.Script(db)
+			if has("refused", db) {
+				if err == nil {
+					t.Errorf("%s: not refused", db)
+				}
 				continue
 			}
-			if v, ok := want["rows_read"]; ok {
-				eq("open."+key+".rows_read", tb.RowsRead, v)
+			if err != nil {
+				t.Errorf("%s: %v", db, err)
+				continue
 			}
-			if v, ok := want["warnings"]; ok {
-				eq("open."+key+".warnings", sortedCodes(r.Diagnostics, Warn), sortedAny(v))
+			var text bytes.Buffer
+			for _, q := range s.Before {
+				text.WriteString(q + ";\n")
 			}
-			if e := r.Error(); e != nil {
-				t.Errorf("open.%s: %s", key, e)
+			text.WriteString("-- data\n")
+			for _, q := range s.After {
+				text.WriteString(q + ";\n")
+			}
+			sameFile(t, text.Bytes(), strings.TrimSuffix(path, "txtab")+db+".sql")
+			empty, _ := txtab.Parse([]byte("# texttables=1\n")).Script(db)
+			if (len(s.Notes) > len(empty.Notes)) != has("reported", db) {
+				t.Errorf("%s: reported %q", db, s.Notes)
+			}
+		}
+		extract, _ := e["extract"].(object)
+		for db, want := range extract {
+			for _, k := range []string{"sql-pre-data", "sql-post-data", "sql-dql"} {
+				got, err := d.SQLFor(db, k)
+				if err != nil {
+					t.Error(err)
+				}
+				same(t, db+" "+k, append([]string{}, got...), texts(want.(object)[k]))
+			}
+		}
+		for _, db := range texts(e["extract_error"]) {
+			if _, err := d.SQLFor(db); err == nil {
+				t.Errorf("%s: extracted", db)
+			}
+		}
+	})
+}
+
+func recordsOf(t *testing.T, v any) (out []txtab.Record) {
+	data, _ := json.Marshal(v)
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func valuesOf(v any) []string {
+	switch v := v.(type) {
+	case bool:
+		if v {
+			return []string{"1"}
+		}
+		return nil
+	case float64:
+		return []string{strconv.Itoa(int(v))}
+	}
+	return texts(v)
+}
+
+// attrsOf reads an object in the order of its keys, or a list of pairs.
+func attrsOf(t *testing.T, data json.RawMessage) (out txtab.Attrs) {
+	var pairs [][2]any
+	if data != nil && json.Unmarshal(data, &pairs) != nil {
+		var m txtab.Map[any]
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range m.All() {
+			pairs = append(pairs, [2]any{k, v})
+		}
+	}
+	for _, p := range pairs {
+		out.Set(p[0].(string), valuesOf(p[1])...)
+	}
+	return out
+}
+
+func writeNew(t *testing.T, e object) ([]byte, error) {
+	var tables []*txtab.NewTable
+	for _, x := range e["tables"].([]any) {
+		o := x.(object)
+		n := &txtab.NewTable{Name: o["name"].(string), Rows: txtab.Records(recordsOf(t, o["rows"])), Lines: texts(o["lines"])}
+		raw := e["raw"].([]rawTable)[len(tables)]
+		n.Keys = attrsOf(t, raw.Keys)
+		for _, c := range raw.Columns {
+			n.Columns = append(n.Columns, attrsOf(t, c))
+		}
+		tables = append(tables, n)
+	}
+	var out bytes.Buffer
+	_, err := txtab.Write(&out, tables, texts(e["lines"])...)
+	return out.Bytes(), err
+}
+
+// rawTable keeps the order of keys.
+type rawTable struct {
+	Keys    json.RawMessage
+	Columns []json.RawMessage
+}
+
+func rawTables(t *testing.T) map[string][]rawTable {
+	data, err := os.ReadFile(filepath.Join(spec(t), "fixtures", "write", "fixtures.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all struct {
+		Entries []struct {
+			ID     string
+			Tables []rawTable
+		}
+	}
+	if err := json.Unmarshal(data, &all); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]rawTable{}
+	for _, e := range all.Entries {
+		out[e.ID] = e.Tables
+	}
+	return out
+}
+
+func edit(t *testing.T, e object, path string) ([]byte, error) {
+	f, err := txtab.OpenEditor(path)
+	if err != nil {
+		return nil, err
+	}
+	index := func(v any) int { return int(v.(float64)) }
+	put := func(tab *txtab.EditTable, r *txtab.Row, v any) {
+		for c, x := range v.(object) {
+			p, err := strconv.Atoi(c)
+			if err != nil {
+				p = tab.Table.Find(c)
+			}
+			r.Values[p] = txtab.Null()
+			if s, ok := x.(string); ok {
+				r.Values[p] = txtab.Text(s)
 			}
 		}
 	}
-	if c, ok := x["comment"].(map[string]any); ok {
-		if comment == nil {
-			t.Errorf("comment: not an archive")
-			return ""
-		}
-		if v, ok := c["truncated"]; ok {
-			eq("comment.truncated", comment.Truncated, v)
-		}
-		if v, ok := c["flag_line"]; ok {
-			eq("comment.flag_line", optInt(comment.FlagLine), v)
-		}
-		if v, ok := c["kept_tables"]; ok {
-			var kept []any
-			for _, n := range comment.KeptTables {
-				kept = append(kept, optStr(n))
+	for _, x := range e["edits"].([]any) {
+		x := x.(object)
+		tab := f.Tables[index(x["table"])]
+		var err error
+		if order, ok := x["order"].([]any); ok {
+			var rows []*txtab.Row
+			for _, i := range order {
+				rows = append(rows, tab.Rows[index(i)])
 			}
-			eq("comment.kept_tables", kept, v)
-		}
-		if v, ok := c["contains_comments"]; ok {
-			eq("comment.contains_comments", comment.ContainsComments, v)
-		}
-		if v, ok := c["equals_main_without_data"]; ok {
-			eq("comment.equals_main_without_data", comment.EqualsMainWithoutData, v)
-		}
-		if v, ok := c["max_bytes"]; ok && float64(comment.Bytes) > v.(float64) {
-			t.Errorf("comment: %d bytes > %v", comment.Bytes, v)
-		}
-		has := map[string]bool{}
-		for _, k := range comment.Keywords {
-			has[k] = true
-		}
-		if v, ok := c["includes"].([]any); ok {
-			for _, k := range v {
-				if !has[k.(string)] {
-					t.Errorf("comment: missing %s", k)
+			tab.Rows = rows
+		} else if i, ok := x["remove"]; ok {
+			tab.Rows = slices.Delete(tab.Rows, index(i), index(i)+1)
+		} else if v, ok := x["add"]; ok {
+			var r *txtab.Row
+			if r, err = tab.Add(nil); err == nil {
+				put(tab, r, v)
+				if x["at"] != nil {
+					tab.Rows = slices.Insert(tab.Rows[:len(tab.Rows)-1], index(x["at"]), r)
+				}
+			}
+		} else if v, ok := x["set"]; ok {
+			put(tab, tab.Rows[index(x["row"])], v)
+		} else {
+			for _, pair := range x["keys"].([]any) {
+				key, v := pair.([]any)[0].(string), valuesOf(pair.([]any)[1])
+				if c, ok := x["column"]; ok {
+					err = tab.SetColumn(c.(string), key, v...)
+				} else {
+					err = tab.Set(key, v...)
+				}
+				if err != nil {
+					return nil, err
 				}
 			}
 		}
-		if v, ok := c["excludes"].([]any); ok {
-			for _, k := range v {
-				if has[k.(string)] {
-					t.Errorf("comment: has %s", k)
-				}
-			}
+		if err != nil {
+			return nil, err
 		}
 	}
-	return ""
+	return f.Bytes()
+}
+
+func TestWrite(t *testing.T) {
+	raw := rawTables(t)
+	each(t, "write", func(t *testing.T, e object, path string) {
+		id := e["id"].(string)
+		isNew := strings.HasPrefix(id, "new/")
+		var got []byte
+		var err error
+		if isNew {
+			e["raw"] = raw[id]
+			got, err = writeNew(t, e)
+		} else {
+			got, err = edit(t, e, path)
+			path = strings.TrimSuffix(path, "txtab") + "expected.txtab"
+		}
+		if e["error"] == true {
+			if err == nil {
+				t.Error("not refused")
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		sameFile(t, got, path)
+		d := (&txtab.Reader{FS: os.DirFS(filepath.Dir(path))}).Parse(got)
+		if !d.OK() || isNew && (!d.Verified() || len(d.Warnings()) > 0) {
+			t.Errorf("%v", d.Diagnostics)
+		}
+		if isNew {
+			for i, x := range e["tables"].([]any) {
+				same(t, "read back", append([]txtab.Record{}, d.Tables[i].Records...), x.(object)["rows"])
+			}
+		}
+	})
 }

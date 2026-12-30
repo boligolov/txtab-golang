@@ -3,306 +3,330 @@ package txtab
 import (
 	"archive/zip"
 	"bytes"
-	"compress/bzip2"
-	"fmt"
+	"errors"
 	"io"
-	"path"
-	"regexp"
-	"sort"
+	"math"
+	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding/charmap"
 )
 
-// MethodNames are the ZIP compression methods the spec allows (archive.md#compression-and-encryption).
-var MethodNames = map[uint16]string{0: "Store", 8: "Deflate", 9: "Deflate64", 12: "BZIP2", 14: "LZMA", 93: "Zstandard"}
+// The archive extension: .txtab.zip, its comment, and tables stored by column.
 
-// decodedMethods are the ones this implementation reads.
-var decodedMethods = map[uint16]bool{0: true, 8: true, 12: true, 14: true}
+// unpackLimit is how many bytes an archive may unpack to; more is taken for a trap.
+const unpackLimit = 1 << 32
 
-// CommentInfo describes an archive's ZIP comment.
-type CommentInfo struct {
-	Present               bool
-	Bytes                 int
-	Valid                 bool
-	Text                  string
-	Truncated             bool
-	FlagLine              int // 0 when absent
-	KeptTables            []string
-	ContainsComments      bool
-	EqualsMainWithoutData bool
-	Keywords              []string
+const truncated = "# meta-comment-truncated"
+
+// archive has the files of an opened .txtab.zip.
+type archive struct {
+	main, comment []byte
+
+	names map[string]*zip.File // the first of each name
+	mu    sync.Mutex
+	left  int64
 }
 
-// ArchiveResult is a parsed .txtab.zip.
-type ArchiveResult struct {
-	Doc      *Doc
-	Entries  []string
-	MainName string
-	Comment  CommentInfo
-	// Source reads archive entries first, then next to the archive.
-	Source Source
-	Gap    string
-	// Opened holds the storage=columns tables opened during verification, by table index.
-	Opened map[int]*OpenResult
+func openArchive(data []byte) (*archive, *Diagnostic) {
+	unreadable := func(why string) *Diagnostic { return failure("archive-unreadable", 0, why) }
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+		return nil, unreadable(err.Error())
+	}
+	if len(z.File) == 0 {
+		return nil, unreadable("no files in it")
+	}
+	a := &archive{comment: []byte(z.Comment), names: map[string]*zip.File{}, left: unpackLimit}
+	for i, f := range z.File {
+		name := f.Name
+		if f.NonUTF8 {
+			name, _ = charmap.CodePage437.NewDecoder().String(name)
+		}
+		if i == 0 && !fitsIn("archive", "main-file", name) {
+			return nil, unreadable("the first entry is " + name)
+		}
+		if a.names[name] == nil && !strings.HasSuffix(name, "/") {
+			a.names[name] = f
+		}
+	}
+	if a.main, err = a.unpack(z.File[0]); err != nil {
+		return nil, unreadable(err.Error())
+	}
+	return a, nil
 }
 
-func failDoc(code, msg string) *Doc {
-	d := newDiag(code, msg, 0, -1)
-	return &Doc{Recognized: true, Error: &d, Diagnostics: []Diagnostic{d}, FirstLine: map[string]string{}, Meta: map[string]string{}}
-}
-
-type archiveSource struct {
-	byName  map[string]*zip.File
-	names   []string
-	base    string
-	outside Source
-}
-
-func (s *archiveSource) Read(p string) ([]byte, bool, error) {
-	f := s.byName[path.Clean(s.base+p)]
-	if f != nil && !strings.HasSuffix(f.Name, "/") {
-		if f.Flags&1 != 0 {
-			return nil, false, &GapError{f.Name + " is encrypted"}
-		}
-		if !decodedMethods[f.Method] {
-			return nil, false, &GapError{MethodNames[f.Method] + " is not implemented here"}
-		}
-		b, err := readEntry(f)
-		return b, err == nil, err
+func (a *archive) unpack(f *zip.File) ([]byte, error) {
+	if f.Flags&1 != 0 {
+		return nil, errors.New("it is encrypted")
 	}
-	if s.outside != nil {
-		return s.outside.Read(p)
-	}
-	return nil, false, nil
-}
-
-func (s *archiveSource) List(dir string) ([]string, bool, error) {
-	prefix := path.Clean(s.base+dir) + "/"
-	seen := map[string]bool{}
-	var out []string
-	for _, n := range s.names {
-		if !strings.HasPrefix(n, prefix) || n == prefix {
-			continue
-		}
-		rest := n[len(prefix):]
-		if k := strings.IndexByte(rest, '/'); k >= 0 {
-			rest = rest[:k+1]
-		}
-		if !seen[rest] {
-			seen[rest] = true
-			out = append(out, rest)
-		}
-	}
-	if len(out) > 0 {
-		sort.Strings(out)
-		return out, true, nil
-	}
-	if s.outside != nil {
-		return s.outside.List(dir)
-	}
-	return nil, false, nil
-}
-
-// ParseArchive parses a .txtab.zip. archiveName is its file name (for the main-file rule); outside reads next to it.
-func ParseArchive(data []byte, archiveName string, outside Source) *ArchiveResult {
-	res := &ArchiveResult{Opened: map[int]*OpenResult{}}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		res.Doc = failDoc("zip-main-not-first", err.Error())
-		res.Doc.Recognized = false
-		return res
-	}
-	zr.RegisterDecompressor(12, func(r io.Reader) io.ReadCloser { return io.NopCloser(bzip2.NewReader(r)) })
-	for _, f := range zr.File {
-		res.Entries = append(res.Entries, f.Name)
-	}
-	if len(zr.File) == 0 || strings.HasSuffix(zr.File[0].Name, "/") || !strings.HasSuffix(zr.File[0].Name, ".txtab") {
-		first := "missing"
-		if len(zr.File) > 0 {
-			first = zr.File[0].Name
-		}
-		res.Doc = failDoc("zip-main-not-first", "the first entry is "+first+", not a .txtab main file")
-		return res
-	}
-	main := zr.File[0]
-	base := regexp.MustCompile(`(?i)\.zip$`).ReplaceAllString(path.Base(strings.ReplaceAll(archiveName, `\`, "/")), "")
-	if b := path.Base(main.Name); b != base && b != "data.txtab" {
-		res.Doc = failDoc("zip-main-bad-name", fmt.Sprintf("main file %s; expected %s or data.txtab", main.Name, base))
-		return res
-	}
-	if main.Flags&1 != 0 {
-		res.Doc = failDoc("zip-encrypted", main.Name+" is encrypted and no password was given")
-		return res
-	}
-	if _, allowed := MethodNames[main.Method]; !allowed {
-		res.Doc = failDoc("zip-unsupported-compression", fmt.Sprintf("%s uses compression method %d", main.Name, main.Method))
-		return res
-	}
-	if !decodedMethods[main.Method] {
-		res.Doc = &Doc{Recognized: true, FirstLine: map[string]string{}, Meta: map[string]string{}}
-		res.Gap = MethodNames[main.Method] + " decompression is not implemented here"
-		return res
-	}
-	body, err := readEntry(main)
-	if err != nil {
-		res.Doc = failDoc("zip-main-not-first", err.Error())
-		return res
-	}
-	doc := Parse(body)
-	res.Doc = doc
-	res.MainName = main.Name
-	src := &archiveSource{byName: map[string]*zip.File{}, base: main.Name[:strings.LastIndex(main.Name, "/")+1], outside: outside}
-	for _, f := range zr.File {
-		src.byName[f.Name] = f
-		src.names = append(src.names, f.Name)
-	}
-	res.Source = src
-	if !doc.OK {
-		return res
-	}
-	for _, t := range doc.Tables {
-		if t.Storage != "columns" {
-			continue
-		}
-		r := OpenTable(t, src)
-		res.Opened[t.Index] = r
-		if r.Gap != "" {
-			res.Gap = r.Gap
-			continue
-		}
-		if e := r.Error(); e != nil {
-			doc.OK = false
-			doc.Error = e
-			doc.Diagnostics = append(doc.Diagnostics, *e)
-			return res
-		}
-	}
-	res.Comment = readComment([]byte(zr.Comment), doc)
-	return res
-}
-
-// readEntry returns an entry's bytes; LZMA (method 14) is decoded here, the rest by archive/zip.
-func readEntry(f *zip.File) ([]byte, error) {
-	if f.Method == 14 {
-		raw, err := f.OpenRaw()
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(raw)
-		if err != nil {
-			return nil, err
-		}
-		return decodeZipLZMA(data, f.UncompressedSize64)
-	}
-	rc, err := f.Open()
+	r, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
-	return io.ReadAll(rc)
+	defer r.Close()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out, err := io.ReadAll(io.LimitReader(r, a.left+1)) // counts what is really unpacked
+	if a.left -= int64(len(out)); a.left < 0 {
+		a.left = 0
+		return nil, errors.New("more data than the limit")
+	}
+	return out, err
 }
 
-var reTableName = regexp.MustCompile(`(?:^| )name=(\S+)`)
+func (a *archive) read(path string) ([]byte, bool) {
+	f := a.names[path]
+	if f == nil {
+		return nil, false
+	}
+	data, err := a.unpack(f)
+	return data, err == nil
+}
 
-func readComment(raw []byte, doc *Doc) CommentInfo {
-	info := CommentInfo{}
-	if len(raw) == 0 {
-		return info
-	}
-	info.Present = true
-	info.Bytes = len(raw)
-	add := func(code, msg string) { doc.Diagnostics = append(doc.Diagnostics, newDiag(code, msg, 0, -1)) }
-	if !utf8.Valid(raw) {
-		add("zip-comment-not-utf8", "the archive comment is not UTF-8")
-		return info
-	}
-	info.Text = string(raw)
-	lines := fileLines(info.Text)
-	P := doc.Prefix
-	isSys := func(x string) bool { return x == P || strings.HasPrefix(x, P+" ") }
-	kw := func(x string) string {
-		if x == P {
-			return "--"
-		}
-		rest := x[len(P)+1:]
-		if k := strings.IndexByte(rest, ' '); k >= 0 {
-			return rest[:k]
-		}
-		return rest
-	}
-	allSys := true
-	for _, x := range lines {
-		allSys = allSys && isSys(x)
-	}
-	if len(lines) == 0 || !strings.HasPrefix(lines[0], P+" texttables=") || !allSys {
-		add("zip-comment-not-prefix", "the archive comment is not a Text Tables prefix of the main file")
-		return info
-	}
-	kws := map[string]bool{}
-	for _, x := range lines[1:] {
-		kws[kw(x)] = true
-		info.ContainsComments = info.ContainsComments || kw(x) == "--"
-	}
-	for k := range kws {
-		info.Keywords = append(info.Keywords, k)
-	}
-	sort.Strings(info.Keywords)
-	flag := -1
-	for k, x := range lines {
-		if x == P+" meta-comment-truncated" {
-			flag = k
-			break
+func (a *archive) list(directory string) []string {
+	var out []string
+	for n := range a.names {
+		if name, ok := strings.CutPrefix(n, join(directory, "")); ok {
+			out = append(out, name)
 		}
 	}
-	info.Truncated = flag >= 0
-	if flag >= 0 {
-		info.FlagLine = flag + 1
+	slices.Sort(out)
+	return out
+}
+
+// description gives the lines of the main file that belong in the ZIP comment.
+func description(main string) []string {
+	all := lines(main)
+	out, data := all[:1:1], false
+	for _, s := range all[1:] {
+		switch {
+		case isTable(s):
+			data = false
+		case s == "" || strings.Trim(s, " ") == "#" || s == "# --" || strings.HasPrefix(s, "# -- "):
+			continue
+		case !strings.HasPrefix(s, "# ") || strings.HasPrefix(s, "# page "):
+			data = true
+		}
+		if !data {
+			out = append(out, s)
+		}
 	}
-	for _, x := range lines {
-		if kw(x) == "table" {
-			name := ""
-			if m := reTableName.FindStringSubmatch(x[len(P)+7:]); m != nil {
-				name = m[1]
+	return out
+}
+
+// levelOf says which lines go first when the comment is too long for all.
+func levelOf(s string) int {
+	kw, _, _ := strings.Cut(s[2:], " ")
+	switch {
+	case strings.HasPrefix(kw, "meta-"):
+		return 0
+	case kw == "column":
+		return 1
+	case kw == "value" || kw == "foreign-key" || kw == "unique" || kw == "index":
+		return 2
+	case strings.HasPrefix(kw, "agg-"):
+		return 3
+	case kw == "sql-pre-data" || kw == "sql-post-data":
+		return 4
+	case kw == "sql-dql":
+		return 5
+	}
+	return 6
+}
+
+// mainText is false when the file is not UTF-8.
+func mainText(main []byte) (string, bool) {
+	return strings.TrimPrefix(string(main), bom), utf8.Valid(main)
+}
+
+// commentFor gives the ZIP comment that a writer puts into the archive; empty when it does not fit at all.
+func commentFor(main string, limit int) string {
+	all := description(main)
+	text := func(some []string) string { return strings.Join(some, "\n") + "\n" }
+	if out := text(all); len(out) <= limit {
+		return out
+	}
+	best := ""
+	for n := range 7 {
+		some := []string{all[0], truncated}
+		for _, s := range all[1:] {
+			if isTable(s) || levelOf(s) < n {
+				some = append(some, s)
 			}
-			info.KeptTables = append(info.KeptTables, name)
 		}
-	}
-	var mainAll, main []string
-	for _, s := range doc.SystemLines {
-		mainAll = append(mainAll, s.Text)
-		if s.Keyword != "--" {
-			main = append(main, s.Text)
-		}
-	}
-	info.EqualsMainWithoutData = strings.Join(lines, "\n") == strings.Join(mainAll, "\n")
-	var body []string
-	for k, x := range lines {
-		if !(k == flag && flag == 1) {
-			body = append(body, x)
-		}
-	}
-	j, sub := 0, true
-	for _, x := range body {
-		for j < len(main) && main[j] != x {
-			j++
-		}
-		if j == len(main) {
-			sub = false
+		next := text(some)
+		if len(next) > limit {
 			break
 		}
-		j++
+		best = next
 	}
-	tablesKept := true
-	for _, s := range doc.SystemLines {
-		if s.Keyword == "table" && indexOf(body, s.Text) < 0 {
-			tablesKept = false
+	return best
+}
+
+// commentFits says whether the ZIP comment is the description of the main file.
+func commentFits(comment, main []byte) bool {
+	text, ok := mainText(main)
+	if !ok || !utf8.Valid(comment) {
+		return false
+	}
+	got, want := lines(string(comment)), description(text)
+	if len(got) < 2 || got[1] != truncated {
+		return slices.Equal(got, want)
+	}
+	got = slices.Delete(got, 1, 2)
+	if got[0] != want[0] {
+		return false
+	}
+	// every line of the comment in the same order, and every table line of the file
+	at := 0
+	for _, s := range want {
+		if at < len(got) && got[at] == s {
+			at++
+		} else if isTable(s) {
+			return false
 		}
 	}
-	complete := len(body) == len(main)
-	if !sub || len(body) == 0 || body[0] != main[0] || !tablesKept || (!info.Truncated && !complete) || (flag >= 0 && flag != 1) {
-		add("zip-comment-disagree", "the archive comment disagrees with the main file")
-		return info
+	return at == len(got)
+}
+
+// storage has storage= and section-size= of a table line.
+type storage struct {
+	columns bool
+	section int // 0: none
+	wrong   int // how many of the two keys make no sense
+}
+
+func storageOf(keys *Attrs) (out storage) {
+	if s, ok := keys.Lookup("storage"); ok {
+		out.columns = s == "columns" && strings.HasSuffix(keys.Get("reference"), "/")
+		if !out.columns && s != "rows" {
+			out.wrong++
+		}
 	}
-	info.Valid = true
-	return info
+	if n, ok := keys.Lookup("section-size"); ok {
+		if out.columns && fitsIn("archive", "section-size", n) {
+			out.section = number(n)
+		} else {
+			out.wrong++
+		}
+	}
+	return out
+}
+
+// columnFile is a column of a table that is stored by column.
+type columnFile struct {
+	index    int
+	name     string
+	sections []section
+	values   []string
+}
+
+type section struct {
+	first int
+	path  string
+}
+
+// readColumns gives the records of a table that is stored by column, the header row first. False: it is stored by row.
+func readColumns(d *Doc, t *Table) (records [][]string, stored bool, err *Diagnostic) {
+	how := storageOf(&t.Keys)
+	if !how.columns {
+		return nil, false, nil
+	}
+	t.byName, t.Read = true, false
+	directory := resolve(t.Reference)
+	columns := columnFiles(d.files, directory, how.section > 0)
+	if len(columns) == 0 {
+		d.report("reference-not-found", t.Line, t.Reference)
+		return nil, true, nil
+	}
+	whole := true
+	for _, c := range columns {
+		for k, s := range c.sections {
+			path := join(directory, s.path)
+			raw, ok := d.files.read(path)
+			if !ok {
+				d.report("reference-not-found", t.Line, path)
+				return nil, true, nil
+			}
+			body, known, err := decodeFor(t, raw)
+			if err != nil {
+				return nil, true, err
+			}
+			if !known {
+				d.report("encoding-unsupported", t.Line, t.Keys.Get("encoding"))
+				return nil, true, nil
+			}
+			before := len(c.values)
+			if body != "" {
+				c.values = append(c.values, lines(body)...)
+			}
+			if n := how.section; n > 0 {
+				whole = whole && (k == 0 || n <= math.MaxInt/k) && s.first == k*n && s.first == before && len(c.values)-before <= n
+			}
+		}
+	}
+	rows := len(columns[0].values)
+	for i, c := range columns {
+		whole = whole && c.index == i && len(c.values) == rows
+	}
+	if !whole {
+		d.report("storage-mismatch", t.Line, t.Reference)
+		return nil, true, nil
+	}
+	t.Read = true
+	if t.Header {
+		var names []string
+		for _, c := range columns {
+			names = append(names, c.name)
+		}
+		records = append(records, names)
+	}
+	for i := range rows {
+		r := make([]string, len(columns))
+		for j, c := range columns {
+			r[j] = c.values[i]
+		}
+		records = append(records, r)
+	}
+	return records, true, nil
+}
+
+// columnFiles finds the column files of a directory, in the order of their indexes. Other files are ignored.
+func columnFiles(f files, directory string, sectioned bool) []*columnFile {
+	var out []*columnFile
+	found := map[string]*columnFile{}
+	for _, path := range f.list(directory) {
+		file, s := path, section{0, path}
+		if sectioned {
+			dir, name, ok := strings.Cut(path, "/")
+			if !ok || !fitsIn("archive", "section-file", name) {
+				continue
+			}
+			file, s.first = dir+".col", number(strings.TrimSuffix(name, ".col"))
+		}
+		if !fitsIn("archive", "column-file", file) {
+			continue
+		}
+		c := found[file]
+		if c == nil {
+			index, name, _ := strings.Cut(strings.TrimSuffix(file, ".col"), "-")
+			c = &columnFile{index: number(index), name: name}
+			found[file] = c
+			out = append(out, c)
+		}
+		c.sections = append(c.sections, s)
+	}
+	for _, c := range out {
+		slices.SortFunc(c.sections, func(a, b section) int {
+			if a.first != b.first {
+				return a.first - b.first
+			}
+			return strings.Compare(a.path, b.path)
+		})
+	}
+	slices.SortStableFunc(out, func(a, b *columnFile) int { return a.index - b.index })
+	return out
 }

@@ -1,4 +1,3 @@
-/txtab
-/txtab.exe
-.fixtures.tar
 .idea/
+*.test
+*.out
