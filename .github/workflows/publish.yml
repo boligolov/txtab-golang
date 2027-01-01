@@ -1,0 +1,35 @@
+# Go has no registry to send a package to: a tag such as v1.0.0-beta.1 is the release.
+# This tests the tag, and asks the Go proxy for it: then "go get" and pkg.go.dev know the version.
+# The proxy keeps a version for good, even when the tag is changed or deleted. Start this by hand before the tag: it only tests.
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      GOPROXY: https://proxy.golang.org
+      MODULE: github.com/${{ github.repository }}
+    steps:
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: A new program can use this version
+        run: |
+          go mod init example
+          go get "$MODULE@$GITHUB_REF_NAME"
+          printf 'package main\n\nimport (\n\t"fmt"\n\n\ttxtab "%s"\n)\n\nfunc main() { fmt.Println(txtab.Parse([]byte("# texttables=1\\nid\\n1\\n")).Verified()) }\n' "$MODULE" > main.go
+          test "$(go run .)" = true
