@@ -13,7 +13,7 @@
 //	}
 //
 // Values stay texts, as they are written. The package has no database drivers and never runs SQL. The specification is
-// at https://texttables.dev.
+// at https://txtab.dev.
 package txtab
 
 import (
