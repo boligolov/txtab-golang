@@ -6,7 +6,7 @@ Go library for **Text Tables** (`.txtab`), CSV that describes itself. It reads a
 - The `txtab` command, with backup and restore of databases, is in [txtab-rust](https://github.com/boligolov/txtab-rust).
 
 ```sh
-go get github.com/boligolov/txtab-golang
+go get github.com/boligolov/txtab-golang@v1.0.0-beta.1
 ```
 
 ## Read and check
