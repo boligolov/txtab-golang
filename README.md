@@ -1,113 +1,181 @@
-# txtab-golang
+# Text Tables for Go
 
-Go library for **Text Tables** (`.txtab`), CSV that describes itself. It reads all of Text Tables 1 (draft) with its extensions, checks files, writes new ones, changes existing ones, and makes SQL tables from them. It never runs SQL. It needs Go 1.24 and `golang.org/x/text`.
+**[txtab.dev](https://txtab.dev)** · [Guide](https://txtab.dev/guide/) · [Playground](https://txtab.dev/playground/) · [Specification](https://txtab.dev/spec/)
 
-- Specification and guide: [texttables.dev](https://texttables.dev), source in [boligolov/txtab](https://github.com/boligolov/txtab)
-- The `txtab` command, with backup and restore of databases, is in [txtab-rust](https://github.com/boligolov/txtab-rust).
+A CSV tells you the rows. It doesn't tell you whether `amount` is in dollars, why one value is empty, or which query made the file.
+
+[Text Tables](https://txtab.dev) (`.txtab`) is a CSV with a few `#` lines that do. This library reads, checks, writes and changes such files, and makes database tables from them. It needs Go 1.24 or later, and its only dependency is `golang.org/x/text`.
+
+Here is a whole file, `orders.txtab`. The examples below use it:
+
+```
+# texttables=1
+# meta-source shop database
+# table name=orders primary-key=id
+# column name=id type=long
+# column name=placed type=date
+# column name=amount type=decimal(12,2) unit=USD
+# column name=customer type=string
+# note col=amount Empty until the invoice is issued
+id;placed;amount;customer
+1;2026-10-30;500.00;Smith, Ann
+2;2026-10-31;550.50;Lee, Bo
+# note Paid twice, refund pending
+3;2026-11-01;;Doe, Jo
+```
+
+## Install
 
 ```sh
 go get github.com/boligolov/txtab-golang@v1.0.0-beta.1
 ```
 
-## Read and check
+The package is called `txtab`:
 
 ```go
 import txtab "github.com/boligolov/txtab-golang"
-
-doc, err := txtab.Load("orders.txtab") // .txtab or .txtab.zip, with the files it refers to; err is that of the disk
-doc.OK(), doc.Error                    // readable? if not, why
-doc.Verified(), doc.Diagnostics        // does it break its own description, and where
-
-t := doc.Table("orders")               // nil when there is none
-t.HeaderCells, t.Records               // texts as written: Value{Text, Null}
-t.Column("amount").Attrs.Get("unit")   // attributes of a column line
-t.PrimaryKey, t.ForeignKeys, t.Labels, t.Meta
-t.Aggregates, t.Links                  // from the extensions, as is Parsed of a column
-doc.Notes, doc.SQL
-
-txtab.Parse(data)                      // the same from bytes
-txtab.Peek(data)                       // the description without the data, as it is written
-doc.Markdown("Orders")                 // the description as a page for people
 ```
 
-Values are not converted: `type` of a column says what they are, and `Parsed` has what `parse-as` asks for. `Reader` has the options: an `fs.FS` with the files a document refers to, and the extensions to know.
-
-## Write
+## Read and check a file
 
 ```go
-orders := &txtab.NewTable{
-	Name: "orders",
+doc, err := txtab.Load("orders.txtab") // .txtab.zip works too
+if err != nil {
+	log.Fatal(err) // the file could not be opened
+}
+if !doc.OK() {
+	log.Fatal(doc.Error) // it was opened, but it is not a Text Tables file that can be read
+}
+
+// does the data agree with what the file says about itself?
+for _, d := range doc.Diagnostics {
+	fmt.Println(d)
+}
+fmt.Println(doc.Verified()) // true
+
+orders := doc.Table("orders") // nil when there is no such table
+fmt.Println(orders.Column("amount").Attrs.Get("unit")) // USD
+for _, record := range orders.Records {
+	amount := record[2]
+	fmt.Println(record[3].Text, amount.Text, amount.Null)
+}
+// Smith, Ann 500.00 false
+// Lee, Bo 550.50 false
+// Doe, Jo  true
+```
+
+If somebody types the letter O instead of a zero, the diagnostics tell you which column it breaks and how:
+
+```
+line 6: type-mismatch: a value that does not fit the type: amount decimal(12,2) has "55O.50"
+```
+
+The line is that of the description which the data breaks, here the one of `amount`.
+
+Values are texts, exactly as written, so a decimal doesn't lose digits. The `type` of a column tells you what to convert them to. `txtab.Parse(data)` reads bytes, and `txtab.Reader` has more options, such as an `fs.FS` for the files that a document refers to.
+
+## Describe a CSV you already have
+
+```go
+data, err := os.ReadFile("export.csv")
+if err != nil {
+	log.Fatal(err)
+}
+description, err := txtab.Describe(data, "export.csv", "", "") // encoding and delimiter: "" finds them out
+if err != nil {
+	log.Fatal(err)
+}
+err = os.WriteFile("export.txtab", []byte(description), 0o644)
+```
+
+This guesses the types and writes a small file next to the CSV. The CSV itself doesn't change. Look through the guesses, then add the units and notes that only you know.
+
+## Write a file
+
+```go
+people := &txtab.NewTable{
+	Name: "people",
 	Columns: []txtab.Attrs{
 		txtab.NewAttrs("name", "id", "type", "long"),
-		txtab.NewAttrs("name", "amount", "type", "decimal(12,2)", "unit", "USD"),
+		txtab.NewAttrs("name", "height", "type", "decimal(5,1)", "unit", "cm"),
 	},
 	Keys: txtab.NewAttrs("primary-key", "id"),
 	Rows: txtab.Records([]txtab.Record{
-		{txtab.Text("1"), txtab.Text("5.00")},
+		{txtab.Text("1"), txtab.Text("172.5")},
 		{txtab.Text("2"), txtab.Null()},
 	}),
 }
-counts, err := txtab.WriteFile("orders.txtab", []*txtab.NewTable{orders}, "meta-source crm export") // or .txtab.zip
+_, err := txtab.WriteFile("people.txtab", []*txtab.NewTable{people}, "meta-source survey")
 ```
 
-Null markers, escapes and quotes are chosen by the data. `Rows` is an `iter.Seq2[Record, error]`, so the data does not have to fit in memory: it is gone through at least twice, and has to give the same records each time. `Write` writes to an `io.Writer`.
+Quotes, escapes and the mark for an empty value are chosen for you. `Rows` is an `iter.Seq2[Record, error]`, so the data doesn't have to fit in memory. It is gone through at least twice and must give the same records each time. `txtab.Write` writes to an `io.Writer`.
 
-`txtab.Describe(data, "orders.csv", "", "")` gives the text of a `.txtab` that describes a CSV file next to it, without changing the CSV.
-
-## Change
-
-Changing a file keeps the rest of it: comments, notes, unknown lines, the way values are written.
+## Change a file
 
 ```go
-e, err := txtab.OpenEditor("orders.txtab")
-t := e.Table("orders")
-slices.Reverse(t.Rows)                             // an ordinary slice; notes and comments move with their records
-err = t.SetValue(0, "amount", txtab.Text("5.00"))
-err = t.SetColumn("amount", "unit", "USD")
-data, err := e.Bytes()                             // rows=, order= and aggregates are corrected or dropped
+editor, err := txtab.OpenEditor("orders.txtab")
+if err != nil {
+	log.Fatal(err)
+}
+table := editor.Table("orders")
+if err := table.SetValue(2, "amount", txtab.Text("75.00")); err != nil {
+	log.Fatal(err)
+}
+if err := table.SetColumn("amount", "description", "With VAT"); err != nil {
+	log.Fatal(err)
+}
+slices.Reverse(table.Rows) // an ordinary slice
+
+data, err := editor.Bytes()
+if err != nil {
+	log.Fatal(err)
+}
+err = os.WriteFile("orders.txtab", data, 0o644)
 ```
 
-## SQL
+Comments, notes and the way other values are written stay as they were. A note moves together with its record.
+
+## Make a database table
 
 ```go
-doc.SQLFor("postgres")                // what is written in the file for this database
-doc.SQLFor("postgres", "sql-dql")     // only the queries
+script, err := doc.Script("postgres")
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(script.Before[0]) // the CREATE TABLE statement
+fmt.Println(script.Notes)     // what this database can't do
 
-s, err := doc.Script("postgres")      // CREATE TABLE from the description, with the file's own SQL in its place
-s.Before, s.After, s.Notes            // statements before and after the data, and what the database cannot do
-s, err = doc.ScriptInSchemas("postgres") // the same with each table in its schema=, not where the connection points
-for q, err := range s.Statements() {} // the same with INSERT statements for the data, in the order to run them
+// the same with INSERTs for the data, in the order to run
+for statement, err := range script.Statements() {
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(statement)
+}
 ```
 
-Dialects: postgres, mysql, mariadb, mssql, oracle, clickhouse, duckdb, sqlite. A file may come from anyone: look at `doc.SQL` before you run what is written in it.
+You can use `postgres`, `mysql`, `mariadb`, `mssql`, `oracle`, `clickhouse`, `duckdb` and `sqlite`. The library only gives you the statements and never runs them. `doc.ScriptInSchemas` puts each table in the schema that the file names.
 
-What cannot be written, changed or made in a database is refused with a `*txtab.Error`.
+A file can also carry its own SQL. `doc.SQLFor("postgres")` gives it to you. Read it before you run it: a file may come from anyone.
 
-## Vocabularies
+## Also useful
 
-The code is driven by the vocabularies of the specification: [core.json](https://texttables.dev/spec/core.json), [extensions.json](https://texttables.dev/spec/extensions.json) and [ddl.json](https://texttables.dev/spec/ddl.json). Copies of them are in `data`. To take new versions when the specification changes:
-
-```sh
-scripts/fetch-spec.sh
-powershell -ExecutionPolicy Bypass -File scripts/fetch-spec.ps1   # Windows
-```
-
-## Tests
-
-```sh
-go test ./...
-```
-
-They run the fixtures of the specification from `../texttables`, or from `$TXTAB_SPEC`.
-
-## Layout
-
-| File | What |
+| | |
 | --- | --- |
-| `txtab.go`, `model.go`, `attrs.go`, `diagnostic.go` | The way in, and what a file becomes: `Doc`, `Table`, `Column` |
-| `lines.go`, `read.go`, `check.go`, `types.go`, `num.go` | The core: lines, records, keys, types |
-| `extensions.go`, `formats.go`, `archive.go`, `files.go` | The extensions, archives, files a document refers to |
-| `write.go`, `edit.go`, `describe.go` | A new file, a changed file, a description of a CSV |
-| `ddl.go` | SQL |
-| `markdown.go` | Markdown |
-| `vocab.go`, `data/` | `core.json`, `extensions.json`, `ddl.json`: the vocabularies, updated by `scripts/fetch-spec` |
+| `doc.Notes`, `doc.SQL` | the notes and the SQL of the file |
+| `orders.PrimaryKey`, `orders.ForeignKeys`, `orders.Labels`, `orders.Meta` | what the file says about a table |
+| `orders.Aggregates`, `orders.Links` | totals and links |
+| `doc.Markdown("Orders")` | a page of documentation in Markdown |
+| `txtab.Peek(data)` | the description without the data |
+
+When something can't be written, changed or made in a database, the error is a `*txtab.Error`.
+
+## Learn more
+
+- [The reference](https://pkg.go.dev/github.com/boligolov/txtab-golang) lists every type and function.
+- [The guide](https://txtab.dev/guide/) explains the format, and the [playground](https://txtab.dev/playground/) lets you try it in the browser.
+- [The `txtab` command](https://github.com/boligolov/txtab-rust/blob/master/cli/README.md) works with files and databases from the terminal.
+- Something is unclear or broken? [Open an issue](https://github.com/boligolov/txtab-golang/issues).
+- Want to change the library? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+The format and the library are in beta: details may still change before 1.0. License: MIT.
